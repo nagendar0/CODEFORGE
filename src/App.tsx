@@ -23,6 +23,7 @@ import { BottomToolbar } from './components/Toolbar/BottomToolbar';
 import { LANGUAGE_MAP, LANGUAGES } from './data/languages';
 import { isRunningAsInstalledApp, usePWAInstall } from './hooks/usePWAInstall';
 import { ideBridge, isBackendUnavailableError } from './services/bridge';
+import { applyAppUpdate, getClientAppVersion } from './utils/appVersion';
 import { isRuntimeActive } from './utils/runtimeStatus';
 import type {
   AppSettings,
@@ -345,8 +346,9 @@ export default function App() {
       const loadedSettings = await loadBackendData(false);
       if (cancelled) return;
 
+      lastUpdateCheckAtRef.current = Date.now();
       void ideBridge
-        .checkForUpdates()
+        .checkForUpdates(loadedSettings.updateFeedUrl?.trim() || undefined)
         .then((u) => {
           if (!cancelled) setUpdateInfo(u);
         })
@@ -367,6 +369,78 @@ export default function App() {
       cancelled = true;
     };
   }, [loadBackendData]);
+
+  const lastUpdateCheckAtRef = useRef(0);
+
+  const updateFeedUrlRef = useRef(settings.updateFeedUrl);
+  useEffect(() => {
+    updateFeedUrlRef.current = settings.updateFeedUrl;
+  }, [settings.updateFeedUrl]);
+
+  // Listen for background Service Worker updates, periodic checks, and focus/online re-checks
+  useEffect(() => {
+    const runThrottledCheck = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const now = Date.now();
+      if (now - lastUpdateCheckAtRef.current < 60_000) return;
+      lastUpdateCheckAtRef.current = now;
+      const feed = updateFeedUrlRef.current?.trim() || undefined;
+      void ideBridge
+        .checkForUpdates(feed)
+        .then((info) => {
+          setUpdateInfo((prev) => {
+            if (
+              info.status === 'update_available' &&
+              info.latestVersion &&
+              prev?.latestVersion !== info.latestVersion
+            ) {
+              setDismissedUpdateVersion(null);
+            }
+            return info;
+          });
+        })
+        .catch(() => {
+          // non-fatal background check
+        });
+    };
+
+    const handleSwUpdate = () => {
+      lastUpdateCheckAtRef.current = 0;
+      const feed = updateFeedUrlRef.current?.trim() || undefined;
+      void ideBridge
+        .checkForUpdates(feed)
+        .then((info) => {
+          setUpdateInfo(info);
+          setDismissedUpdateVersion(null);
+        })
+        .catch(() => {
+          const v = getClientAppVersion();
+          setUpdateInfo({
+            status: 'update_available',
+            currentVersion: v,
+            latestVersion: v,
+            message: 'A new build is ready to apply. Reload to update.',
+            releaseNotes: 'A newer version of CodeForge has been downloaded.',
+            downloadUrl: null,
+            publishedAt: new Date().toISOString(),
+            source: 'service-worker',
+            checkedAt: new Date().toISOString(),
+          });
+          setDismissedUpdateVersion(null);
+        });
+    };
+
+    const intervalId = window.setInterval(runThrottledCheck, 5 * 60 * 1000);
+    window.addEventListener('cf-sw-update-available', handleSwUpdate);
+    window.addEventListener('focus', runThrottledCheck);
+    window.addEventListener('online', runThrottledCheck);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('cf-sw-update-available', handleSwUpdate);
+      window.removeEventListener('focus', runThrottledCheck);
+      window.removeEventListener('online', runThrottledCheck);
+    };
+  }, []);
 
   // Automatically re-check backend when returning online or refocusing if previously offline
   useEffect(() => {
@@ -761,16 +835,45 @@ export default function App() {
     [runtimes],
   );
 
-  const handleCheckForUpdates = useCallback(async (feedUrl?: string) => {
-    setIsCheckingUpdates(true);
-    try {
-      const info = await ideBridge.checkForUpdates(feedUrl);
-      setUpdateInfo(info);
-      return info;
-    } finally {
-      setIsCheckingUpdates(false);
-    }
-  }, []);
+  const handleCheckForUpdates = useCallback(
+    async (feedUrl?: string): Promise<AppUpdateCheckResult> => {
+      setIsCheckingUpdates(true);
+      lastUpdateCheckAtRef.current = Date.now();
+      const effectiveFeed =
+        typeof feedUrl === 'string'
+          ? feedUrl.trim() || undefined
+          : settings.updateFeedUrl?.trim() || undefined;
+      try {
+        const info = await ideBridge.checkForUpdates(effectiveFeed);
+        setUpdateInfo(info);
+        if (info.status === 'update_available') {
+          setDismissedUpdateVersion(null);
+        }
+        return info;
+      } catch (err) {
+        const currentVersion = getClientAppVersion();
+        const fallbackInfo: AppUpdateCheckResult = {
+          status: 'error',
+          currentVersion,
+          latestVersion: null,
+          message:
+            err instanceof Error
+              ? `Could not check for updates: ${err.message}`
+              : 'Could not check for updates.',
+          releaseNotes: null,
+          downloadUrl: null,
+          publishedAt: null,
+          source: 'local',
+          checkedAt: new Date().toISOString(),
+        };
+        setUpdateInfo(fallbackInfo);
+        return fallbackInfo;
+      } finally {
+        setIsCheckingUpdates(false);
+      }
+    },
+    [settings.updateFeedUrl],
+  );
 
   // Horizontal divider drag
   const startHorizontalResize = (e: React.MouseEvent) => {
@@ -944,7 +1047,7 @@ export default function App() {
             ) : (
               <>
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span>v{updateInfo?.currentVersion ?? '1.0.0'}</span>
+                <span>v{updateInfo?.currentVersion ?? getClientAppVersion()}</span>
               </>
             )}
           </button>
@@ -982,10 +1085,10 @@ export default function App() {
               ) : (
                 <button
                   type="button"
-                  onClick={() => window.location.reload()}
+                  onClick={() => void applyAppUpdate()}
                   className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
                 >
-                  Reload Now
+                  Update &amp; Reload
                 </button>
               )}
               <button

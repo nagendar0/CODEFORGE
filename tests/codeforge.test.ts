@@ -519,6 +519,47 @@ describe('Desktop Download Packages & Endpoints', () => {
       expect(cppRt?.resolvedPath).toBeTruthy();
       expect(pyRt?.status).toBe('ready');
       expect(pyRt?.resolvedPath).toBeTruthy();
+
+      const versionJsonRes = await fetch(`${baseUrl}/version.json`);
+      expect(versionJsonRes.status).toBe(200);
+      expect(versionJsonRes.headers.get('cache-control')).toContain('no-store');
+      const versionJson = (await versionJsonRes.json()) as { version: string };
+      expect(versionJson.version).toBe('1.0.0');
+
+      const outdatedCheckRes = await fetch(
+        `${baseUrl}/api/updates/check?clientVersion=0.9.0`,
+      );
+      expect(outdatedCheckRes.status).toBe(200);
+      expect(outdatedCheckRes.headers.get('cache-control')).toContain('no-store');
+      const { updateInfo: outdatedCheck } = (await outdatedCheckRes.json()) as {
+        updateInfo: {
+          status: string;
+          currentVersion: string;
+          latestVersion: string | null;
+          message: string;
+        };
+      };
+      expect(outdatedCheck.status).toBe('update_available');
+      expect(outdatedCheck.currentVersion).toBe('0.9.0');
+      expect(outdatedCheck.latestVersion).toBe('1.0.0');
+      expect(outdatedCheck.message).toContain('New version available');
+
+      const latestCheckRes = await fetch(
+        `${baseUrl}/api/updates/check?clientVersion=1.0.0`,
+      );
+      expect(latestCheckRes.status).toBe(200);
+      expect(latestCheckRes.headers.get('cache-control')).toContain('no-store');
+      const { updateInfo: latestCheck } = (await latestCheckRes.json()) as {
+        updateInfo: {
+          status: string;
+          currentVersion: string;
+          latestVersion: string | null;
+          message: string;
+        };
+      };
+      expect(latestCheck.status).toBe('up_to_date');
+      expect(latestCheck.currentVersion).toBe('1.0.0');
+      expect(latestCheck.message).toBe('You are using the latest version (v1.0.0).');
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) =>

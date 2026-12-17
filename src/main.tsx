@@ -21,7 +21,30 @@ if (typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window)) {
     window.dispatchEvent(new CustomEvent('cf-app-installed'));
   });
 
-  registerSW({ immediate: true });
+  const updateSW = registerSW({
+    immediate: true,
+    onNeedRefresh() {
+      window.__cfSwNeedsRefresh = true;
+      window.__cfApplySwUpdate = updateSW;
+      window.dispatchEvent(new CustomEvent('cf-sw-update-available'));
+    },
+    onRegisteredSW(_swUrl, registration) {
+      if (!registration) return;
+      window.__cfSwRegistration = registration;
+      window.__cfApplySwUpdate = updateSW;
+      if (registration.waiting) {
+        window.__cfSwNeedsRefresh = true;
+        window.dispatchEvent(new CustomEvent('cf-sw-update-available'));
+      }
+      window.setInterval(() => {
+        if (!navigator.onLine) return;
+        void registration.update().catch(() => {
+          // ignore periodic offline check failure
+        });
+      }, 5 * 60 * 1000);
+    },
+  });
+  window.__cfApplySwUpdate = updateSW;
 }
 
 createRoot(document.getElementById('root')!).render(

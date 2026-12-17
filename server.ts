@@ -307,21 +307,43 @@ export function createApp(dbPath?: string) {
     res.json(cleaned);
   });
 
+  app.get('/version.json', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const versionFile = path.resolve(process.cwd(), 'public', 'version.json');
+    if (fs.existsSync(versionFile)) {
+      res.sendFile(versionFile);
+      return;
+    }
+    res.json({ version: '1.0.0' });
+  });
+
   // App updates & version check
-  app.get('/api/updates/check', async (_req, res) => {
+  const sanitizeClientVersion = (raw: unknown): string | undefined => {
+    if (typeof raw !== 'string') return undefined;
+    const cleaned = raw.trim().replace(/^v/i, '');
+    return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(cleaned) ? cleaned : undefined;
+  };
+
+  app.get('/api/updates/check', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const settings = db.getSettings();
+    const clientVersion = sanitizeClientVersion(req.query.clientVersion);
     const updateInfo = await checkForAppUpdates({
       feedUrl: settings.updateFeedUrl,
+      currentVersionOverride: clientVersion,
     });
     res.json({ updateInfo });
   });
 
   app.post('/api/updates/check', async (req, res) => {
-    const body = (req.body ?? {}) as { feedUrl?: unknown };
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as { feedUrl?: unknown; clientVersion?: unknown };
     const settings = db.getSettings();
     const overrideUrl = typeof body.feedUrl === 'string' ? body.feedUrl : settings.updateFeedUrl;
+    const clientVersion = sanitizeClientVersion(body.clientVersion);
     const updateInfo = await checkForAppUpdates({
       feedUrl: overrideUrl,
+      currentVersionOverride: clientVersion,
     });
     res.json({ updateInfo });
   });

@@ -5,13 +5,21 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const pkgJson = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8'),
+) as { version?: string };
+const APP_VERSION = (pkgJson.version ?? '1.0.0').replace(/^v/i, '');
+
 export default defineConfig(() => {
   return {
+    define: {
+      __CODEFORGE_VERSION__: JSON.stringify(APP_VERSION),
+    },
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: [
           'favicon.ico',
           'apple-touch-icon.png',
@@ -53,12 +61,14 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/downloads\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/downloads\//, /^\/version\.json$/],
           maximumFileSizeToCacheInBytes: 16 * 1024 * 1024,
           runtimeCaching: [
             {
               urlPattern: ({ url }) =>
-                url.pathname.startsWith('/api/') || url.pathname.startsWith('/downloads/'),
+                url.pathname.startsWith('/api/') ||
+                url.pathname.startsWith('/downloads/') ||
+                url.pathname === '/version.json',
               handler: 'NetworkOnly',
             },
             {

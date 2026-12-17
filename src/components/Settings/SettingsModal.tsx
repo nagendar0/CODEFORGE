@@ -25,6 +25,7 @@ import type {
   SystemStorageInfo,
   ThemeMode,
 } from '../../types/ide';
+import { applyAppUpdate, getClientAppVersion } from '../../utils/appVersion';
 import { EDITOR_FONT_OPTIONS, findFontOption } from '../../utils/editorFonts';
 import { isRuntimeActive } from '../../utils/runtimeStatus';
 
@@ -748,7 +749,7 @@ export function SettingsModal({
                   <div className="space-y-1">
                     <div className="text-xs text-[var(--cf-text-muted)]">Current Version</div>
                     <div className="text-lg font-mono font-semibold text-[var(--cf-text-primary)]">
-                      v{updateInfo?.currentVersion ?? '1.0.0'}
+                      v{updateInfo?.currentVersion ?? getClientAppVersion()}
                     </div>
                   </div>
 
@@ -756,7 +757,8 @@ export function SettingsModal({
                     type="button"
                     disabled={isCheckingUpdates}
                     onClick={async () => {
-                      const res = await onCheckForUpdates();
+                      const feed = draft.updateFeedUrl?.trim();
+                      const res = await onCheckForUpdates(feed || undefined);
                       setNotice(res.message);
                     }}
                     className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
@@ -768,6 +770,42 @@ export function SettingsModal({
                     )}
                     <span>{isCheckingUpdates ? 'Checking...' : 'Check for Updates'}</span>
                   </button>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-[var(--cf-border)]">
+                  <label
+                    htmlFor="cf-update-feed-url"
+                    className="block text-xs font-medium text-[var(--cf-text-muted)]"
+                  >
+                    Release Feed / GitHub Repo (optional)
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      id="cf-update-feed-url"
+                      type="text"
+                      value={draft.updateFeedUrl ?? ''}
+                      onChange={(e) => setDraft({ ...draft, updateFeedUrl: e.target.value })}
+                      placeholder="owner/repo or https://example.com/version.json"
+                      className="flex-1 px-2.5 py-1.5 font-mono text-xs rounded border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-primary)] placeholder:text-[var(--cf-text-muted)] focus:outline-none focus:border-sky-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={saving || isCheckingUpdates}
+                      onClick={async () => {
+                        setSaving(true);
+                        try {
+                          await onSaveSettings(draft);
+                          const res = await onCheckForUpdates(draft.updateFeedUrl?.trim() || undefined);
+                          setNotice(res.message);
+                        } finally {
+                          setSaving(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] hover:bg-[var(--cf-bg-elevated)] text-xs font-medium text-[var(--cf-text-primary)] whitespace-nowrap shrink-0 disabled:opacity-50"
+                    >
+                      Save &amp; Check
+                    </button>
+                  </div>
                 </div>
 
                 {updateInfo ? (
@@ -832,11 +870,11 @@ export function SettingsModal({
                           ) : (
                             <button
                               type="button"
-                              onClick={() => window.location.reload()}
+                              onClick={() => void applyAppUpdate()}
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
                             >
                               <RefreshCw className="w-3 h-3" />
-                              <span>Reload App to Update</span>
+                              <span>Update &amp; Reload Now</span>
                             </button>
                           )}
                         </div>

@@ -11,6 +11,10 @@ import type {
   SnippetFolder,
   SystemStorageInfo,
 } from '../types/ide';
+import {
+  checkServiceWorkerForUpdate,
+  getClientAppVersion,
+} from '../utils/appVersion';
 import { normalizeRuntimeList, normalizeRuntimeStatus } from '../utils/runtimeStatus';
 
 function isTauriRuntime(): boolean {
@@ -390,14 +394,211 @@ export const ideBridge = {
   },
 
   async checkForUpdates(feedUrl?: string): Promise<AppUpdateCheckResult> {
-    if (typeof feedUrl === 'string') {
-      const data = await httpJson<{ updateInfo: AppUpdateCheckResult }>('/api/updates/check', {
-        method: 'POST',
-        body: JSON.stringify({ feedUrl }),
-      });
-      return data.updateInfo;
+    const clientVersion = getClientAppVersion();
+    const swHasUpdate = isTauriRuntime() ? false : await checkServiceWorkerForUpdate();
+
+    if (!isTauriRuntime()) {
+      try {
+        const hasFeedOverride = typeof feedUrl === 'string';
+        const endpoint = hasFeedOverride
+          ? '/api/updates/check'
+          : `/api/updates/check?clientVersion=${encodeURIComponent(clientVersion)}`;
+        const data = await httpJson<{ updateInfo: AppUpdateCheckResult }>(
+          endpoint,
+          hasFeedOverride
+            ? {
+                method: 'POST',
+                body: JSON.stringify({ feedUrl, clientVersion }),
+              }
+            : undefined,
+        );
+        const serverInfo = data.updateInfo;
+        if (serverInfo.status === 'up_to_date' && swHasUpdate) {
+          return {
+            ...serverInfo,
+            status: 'update_available',
+            message: 'A new build is downloaded and ready to apply. Reload to update.',
+            source: 'service-worker',
+          };
+        }
+        return serverInfo;
+      } catch (err) {
+        if (!isBackendUnavailableError(err)) {
+          return {
+            status: 'error',
+            currentVersion: clientVersion,
+            latestVersion: null,
+            message:
+              err instanceof Error
+                ? `Could not check for updates: ${err.message}`
+                : 'Could not check for updates.',
+            releaseNotes: null,
+            downloadUrl: null,
+            publishedAt: null,
+            source: 'server',
+            checkedAt: new Date().toISOString(),
+          };
+        }
+        // Fall through to direct browser/PWA check when local Node API isn't hosted
+      }
     }
-    const data = await httpJson<{ updateInfo: AppUpdateCheckResult }>('/api/updates/check');
-    return data.updateInfo;
+
+    return clientCheckForUpdates(clientVersion, feedUrl, swHasUpdate);
   },
 };
+
+function compareSimpleSemver(a: string, b: string): number {
+  const parse = (raw: string) => {
+    const m = raw.trim().replace(/^v/i, '').split('+')[0].match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+    if (!m) return null;
+    return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), pre: m[4] ?? '' };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return a.localeCompare(b);
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre.localeCompare(pb.pre);
+}
+
+async function clientCheckForUpdates(
+  clientVersion: string,
+  feedUrl?: string,
+  swHasUpdate = false,
+): Promise<AppUpdateCheckResult> {
+  const checkedAt = new Date().toISOString();
+  const trimmedFeed = (feedUrl ?? '').trim();
+
+  if (swHasUpdate) {
+    return {
+      status: 'update_available',
+      currentVersion: clientVersion,
+      latestVersion: clientVersion,
+      message: 'A new update is ready to apply. Reload to launch the latest version.',
+      releaseNotes: 'A refreshed CodeForge application bundle has been downloaded in the background.',
+      downloadUrl: null,
+      publishedAt: checkedAt,
+      source: 'service-worker',
+      checkedAt,
+    };
+  }
+
+  const candidateUrls: Array<{ url: string; source: string; fallbackLink: string | null }> = [];
+  if (trimmedFeed) {
+    const ghMatch =
+      trimmedFeed.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/) ??
+      trimmedFeed.match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git|\/)?$/i);
+    if (ghMatch) {
+      const owner = ghMatch[1];
+      const repo = ghMatch[2].replace(/\.git$/i, '');
+      candidateUrls.push(
+        {
+          url: `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
+          source: 'github',
+          fallbackLink: `https://github.com/${owner}/${repo}/releases`,
+        },
+        {
+          url: `https://raw.githubusercontent.com/${owner}/${repo}/main/public/version.json`,
+          source: 'github',
+          fallbackLink: `https://github.com/${owner}/${repo}`,
+        },
+      );
+    } else if (trimmedFeed.startsWith('https://')) {
+      candidateUrls.push({ url: trimmedFeed, source: 'remote-feed', fallbackLink: null });
+    }
+  } else if (typeof window !== 'undefined' && window.location.origin.startsWith('http')) {
+    candidateUrls.push({
+      url: `${window.location.origin}/version.json?t=${Date.now()}`,
+      source: 'web-manifest',
+      fallbackLink: null,
+    });
+  }
+
+  for (const candidate of candidateUrls) {
+    try {
+      const res = await fetch(candidate.url, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5000),
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as Record<string, unknown>;
+      const rawVer =
+        typeof json.version === 'string'
+          ? json.version
+          : typeof json.tag_name === 'string'
+            ? json.tag_name
+            : typeof json.name === 'string'
+              ? json.name
+              : '';
+      const latestVersion = rawVer.trim().replace(/^v/i, '');
+      if (!/^\d+\.\d+\.\d+/.test(latestVersion)) continue;
+
+      const releaseNotes =
+        typeof json.releaseNotes === 'string'
+          ? json.releaseNotes
+          : typeof json.notes === 'string'
+            ? json.notes
+            : typeof json.body === 'string'
+              ? json.body
+              : null;
+      const rawLink =
+        typeof json.downloadUrl === 'string'
+          ? json.downloadUrl
+          : typeof json.html_url === 'string'
+            ? json.html_url
+            : candidate.fallbackLink;
+      const downloadUrl = rawLink && rawLink.startsWith('https://') ? rawLink : null;
+      const publishedAt =
+        typeof json.publishedAt === 'string'
+          ? json.publishedAt
+          : typeof json.published_at === 'string'
+            ? json.published_at
+            : null;
+
+      if (compareSimpleSemver(latestVersion, clientVersion) > 0) {
+        return {
+          status: 'update_available',
+          currentVersion: clientVersion,
+          latestVersion,
+          message: `New version available: v${latestVersion}`,
+          releaseNotes,
+          downloadUrl,
+          publishedAt,
+          source: candidate.source,
+          checkedAt,
+        };
+      }
+
+      return {
+        status: 'up_to_date',
+        currentVersion: clientVersion,
+        latestVersion,
+        message: `You are using the latest version (v${clientVersion}).`,
+        releaseNotes,
+        downloadUrl,
+        publishedAt,
+        source: candidate.source,
+        checkedAt,
+      };
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return {
+    status: 'error',
+    currentVersion: clientVersion,
+    latestVersion: null,
+    message: `Could not reach update server while offline. Currently using v${clientVersion}.`,
+    releaseNotes: null,
+    downloadUrl: null,
+    publishedAt: null,
+    source: 'offline',
+    checkedAt,
+  };
+}

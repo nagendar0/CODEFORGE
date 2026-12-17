@@ -196,17 +196,25 @@ export function parseUpdateManifest(payload: unknown): ParsedReleaseManifest {
 }
 
 function readLocalBundledManifest(): ParsedReleaseManifest {
+  const pkgVersion = getCurrentAppVersion();
   const versionPath = path.resolve(process.cwd(), 'public', 'version.json');
   if (fs.existsSync(versionPath)) {
     try {
       const data = JSON.parse(fs.readFileSync(versionPath, 'utf8'));
-      return parseUpdateManifest(data);
+      const parsed = parseUpdateManifest(data);
+      if (compareSemver(pkgVersion, parsed.version) > 0) {
+        return {
+          ...parsed,
+          version: pkgVersion,
+        };
+      }
+      return parsed;
     } catch {
       // fall through to package version
     }
   }
   return {
-    version: getCurrentAppVersion(),
+    version: pkgVersion,
     releaseNotes: null,
     downloadUrl: null,
     publishedAt: null,
@@ -270,9 +278,10 @@ async function fetchManifestFromUrl(
   const res = await fetch(safeUrl, {
     method: 'GET',
     redirect: 'error',
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(4000),
     headers: {
       Accept: 'application/json',
+      'Cache-Control': 'no-cache',
       'User-Agent': `CodeForge/${currentVersion}`,
     },
   });
@@ -319,8 +328,22 @@ export async function checkForAppUpdates(options?: {
     configuredFeed || (appUrlValid ? `${appUrlRaw.replace(/\/+$/, '')}/version.json` : '');
   const isExplicitFeed = Boolean(configuredFeed);
 
+  const localManifest = readLocalBundledManifest();
+  if (!isExplicitFeed && compareSemver(localManifest.version, currentVersion) > 0) {
+    return {
+      status: 'update_available',
+      currentVersion,
+      latestVersion: localManifest.version,
+      message: `New version available: v${localManifest.version}`,
+      releaseNotes: localManifest.releaseNotes,
+      downloadUrl: localManifest.downloadUrl,
+      publishedAt: localManifest.publishedAt,
+      source: 'local-manifest',
+      checkedAt,
+    };
+  }
+
   if (!candidateInput) {
-    const localManifest = readLocalBundledManifest();
     const cmp = compareSemver(localManifest.version, currentVersion);
     if (cmp > 0) {
       return {
