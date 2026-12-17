@@ -204,3 +204,18 @@ export interface EditorTab {
   result: ExecutionResult | null;
   debugTrace?: DebugTraceResult | null;
 }
+
+export type DownloadTargetId = 'win' | 'macos' | 'linux' | 'source';
+
+export interface DownloadPackageDescriptor {
+  id: DownloadTargetId;
+  osLabel: string;
+  filename: string;
+  mimeType: string;
+  version: string;
+  formats: string;
+  requirements: string;
+  sizeBytes: number;
+  sha256: string;
+  launchSteps: string[];
+}

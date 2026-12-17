@@ -731,7 +731,7 @@ export function SettingsModal({
                     type="button"
                     disabled={isCheckingUpdates}
                     onClick={async () => {
-                      const res = await onCheckForUpdates(draft.updateFeedUrl);
+                      const res = await onCheckForUpdates();
                       setNotice(res.message);
                     }}
                     className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
@@ -823,26 +823,6 @@ export function SettingsModal({
                     Click &ldquo;Check for Updates&rdquo; to verify your installed version.
                   </div>
                 )}
-              </div>
-
-              <div className="p-4 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] space-y-2">
-                <label
-                  htmlFor="cf-update-feed-url"
-                  className="block text-xs font-medium text-[var(--cf-text-primary)]"
-                >
-                  Release Manifest / Update Feed URL (optional HTTPS)
-                </label>
-                <input
-                  id="cf-update-feed-url"
-                  type="url"
-                  value={draft.updateFeedUrl ?? ''}
-                  onChange={(e) => setDraft({ ...draft, updateFeedUrl: e.target.value })}
-                  placeholder="https://api.github.com/repos/owner/repo/releases/latest"
-                  className="w-full px-3 py-2 text-xs font-mono rounded border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-primary)] focus:outline-none focus:border-sky-500"
-                />
-                <p className="text-[11px] text-[var(--cf-text-muted)]">
-                  Leave blank to check CodeForge&apos;s built-in release manifest automatically, or provide an HTTPS release JSON or GitHub Releases API endpoint and click Save Settings.
-                </p>
               </div>
             </div>
           )}

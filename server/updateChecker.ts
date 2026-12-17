@@ -213,6 +213,90 @@ function readLocalBundledManifest(): ParsedReleaseManifest {
   };
 }
 
+function resolveUpdateFeedCandidates(rawInput: string): {
+  urls: string[];
+  fallbackRepoUrl: string | null;
+} {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return { urls: [], fallbackRepoUrl: null };
+
+  // Shorthand `owner/repo`
+  const shortMatch = trimmed.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+  // Full GitHub repo URL `https://github.com/owner/repo`
+  const ghUrlMatch = trimmed.match(
+    /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git|\/)?$/i,
+  );
+  const ghPair = shortMatch ?? ghUrlMatch;
+  if (ghPair) {
+    const owner = ghPair[1];
+    const repo = ghPair[2].replace(/\.git$/i, '');
+    return {
+      urls: [
+        `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
+        `https://raw.githubusercontent.com/${owner}/${repo}/main/public/version.json`,
+        `https://raw.githubusercontent.com/${owner}/${repo}/main/package.json`,
+      ],
+      fallbackRepoUrl: `https://github.com/${owner}/${repo}`,
+    };
+  }
+
+  return { urls: [trimmed], fallbackRepoUrl: null };
+}
+
+function readPackageRepositoryUrl(): string {
+  try {
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    if (!fs.existsSync(pkgPath)) return '';
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+      repository?: string | { url?: string };
+    };
+    const raw =
+      typeof pkg.repository === 'string'
+        ? pkg.repository
+        : typeof pkg.repository?.url === 'string'
+          ? pkg.repository.url
+          : '';
+    return raw.replace(/^git\+/, '').trim();
+  } catch {
+    return '';
+  }
+}
+
+async function fetchManifestFromUrl(
+  rawUrl: string,
+  currentVersion: string,
+): Promise<{ parsed: ParsedReleaseManifest; sourceHost: string }> {
+  const safeUrl = await validateSafeHttpsUrl(rawUrl);
+  const res = await fetch(safeUrl, {
+    method: 'GET',
+    redirect: 'error',
+    signal: AbortSignal.timeout(5000),
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': `CodeForge/${currentVersion}`,
+    },
+  });
+
+  if (!res.ok) {
+    throw new Error(`Update server responded with status ${res.status}`);
+  }
+
+  const contentLength = Number(res.headers.get('content-length') ?? 0);
+  if (contentLength > MAX_MANIFEST_BYTES) {
+    throw new Error('Update manifest exceeds allowed size');
+  }
+
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) {
+    throw new Error('Update manifest exceeds allowed size');
+  }
+
+  return {
+    parsed: parseUpdateManifest(JSON.parse(text)),
+    sourceHost: safeUrl.hostname,
+  };
+}
+
 export async function checkForAppUpdates(options?: {
   feedUrl?: string;
   currentVersionOverride?: string;
@@ -220,18 +304,22 @@ export async function checkForAppUpdates(options?: {
   const currentVersion = (options?.currentVersionOverride || getCurrentAppVersion()).replace(/^v/i, '');
   const checkedAt = new Date().toISOString();
 
-  const configuredFeed = (options?.feedUrl ?? '').trim() || (process.env.CODEFORGE_UPDATE_URL ?? '').trim();
+  const configuredFeed =
+    (options?.feedUrl ?? '').trim() ||
+    (process.env.CODEFORGE_UPDATE_URL ?? '').trim() ||
+    readPackageRepositoryUrl();
+
   const appUrlRaw = (process.env.APP_URL ?? '').trim();
   const appUrlValid =
     appUrlRaw &&
     appUrlRaw !== 'MY_APP_URL' &&
     appUrlRaw.startsWith('https://');
 
-  const candidateUrl =
+  const candidateInput =
     configuredFeed || (appUrlValid ? `${appUrlRaw.replace(/\/+$/, '')}/version.json` : '');
   const isExplicitFeed = Boolean(configuredFeed);
 
-  if (!candidateUrl) {
+  if (!candidateInput) {
     const localManifest = readLocalBundledManifest();
     const cmp = compareSemver(localManifest.version, currentVersion);
     if (cmp > 0) {
@@ -260,60 +348,46 @@ export async function checkForAppUpdates(options?: {
     };
   }
 
+  const { urls, fallbackRepoUrl } = resolveUpdateFeedCandidates(candidateInput);
+
   try {
-    const safeUrl = await validateSafeHttpsUrl(candidateUrl);
-    const res = await fetch(safeUrl, {
-      method: 'GET',
-      redirect: 'error',
-      signal: AbortSignal.timeout(5000),
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': `CodeForge/${currentVersion}`,
-      },
-    });
+    let lastError: unknown = null;
+    for (const url of urls) {
+      try {
+        const { parsed, sourceHost } = await fetchManifestFromUrl(url, currentVersion);
+        const cmp = compareSemver(parsed.version, currentVersion);
+        const effectiveDownloadUrl = parsed.downloadUrl ?? fallbackRepoUrl;
 
-    if (!res.ok) {
-      throw new Error(`Update server responded with status ${res.status}`);
+        if (cmp > 0) {
+          return {
+            status: 'update_available',
+            currentVersion,
+            latestVersion: parsed.version,
+            message: `New version available: v${parsed.version}`,
+            releaseNotes: parsed.releaseNotes,
+            downloadUrl: effectiveDownloadUrl,
+            publishedAt: parsed.publishedAt,
+            source: fallbackRepoUrl ? 'github' : sourceHost,
+            checkedAt,
+          };
+        }
+
+        return {
+          status: 'up_to_date',
+          currentVersion,
+          latestVersion: parsed.version,
+          message: `You are using the latest version (v${currentVersion}).`,
+          releaseNotes: parsed.releaseNotes,
+          downloadUrl: effectiveDownloadUrl,
+          publishedAt: parsed.publishedAt,
+          source: fallbackRepoUrl ? 'github' : sourceHost,
+          checkedAt,
+        };
+      } catch (err) {
+        lastError = err;
+      }
     }
-
-    const contentLength = Number(res.headers.get('content-length') ?? 0);
-    if (contentLength > MAX_MANIFEST_BYTES) {
-      throw new Error('Update manifest exceeds allowed size');
-    }
-
-    const text = await res.text();
-    if (Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) {
-      throw new Error('Update manifest exceeds allowed size');
-    }
-
-    const parsed = parseUpdateManifest(JSON.parse(text));
-    const cmp = compareSemver(parsed.version, currentVersion);
-
-    if (cmp > 0) {
-      return {
-        status: 'update_available',
-        currentVersion,
-        latestVersion: parsed.version,
-        message: `New version available: v${parsed.version}`,
-        releaseNotes: parsed.releaseNotes,
-        downloadUrl: parsed.downloadUrl,
-        publishedAt: parsed.publishedAt,
-        source: safeUrl.hostname,
-        checkedAt,
-      };
-    }
-
-    return {
-      status: 'up_to_date',
-      currentVersion,
-      latestVersion: parsed.version,
-      message: `You are using the latest version (v${currentVersion}).`,
-      releaseNotes: parsed.releaseNotes,
-      downloadUrl: parsed.downloadUrl,
-      publishedAt: parsed.publishedAt,
-      source: safeUrl.hostname,
-      checkedAt,
-    };
+    throw lastError ?? new Error('Unable to fetch update manifest');
   } catch (err) {
     if (!isExplicitFeed) {
       const localManifest = readLocalBundledManifest();

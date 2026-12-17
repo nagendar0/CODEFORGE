@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpCircle, CheckCircle2, Code2, FolderCode, Settings, Terminal } from 'lucide-react';
+import { ArrowUpCircle, CheckCircle2, Code2, FolderCode, Settings, Terminal, X } from 'lucide-react';
 import { CodeEditorPane } from './components/Editor/CodeEditorPane';
 import { FontSelector } from './components/FontSelector/FontSelector';
 import { InputPanel } from './components/InputPanel/InputPanel';
@@ -79,6 +79,7 @@ export default function App() {
   const [installResults, setInstallResults] = useState<Record<string, RuntimeInstallResult>>({});
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
 
   // Layout & Panels
@@ -762,6 +763,63 @@ export default function App() {
         </nav>
       </header>
 
+      {/* Update Notification Banner (shown only when a newer release/version is available) */}
+      {updateInfo?.status === 'update_available' &&
+        updateInfo.latestVersion &&
+        dismissedUpdateVersion !== updateInfo.latestVersion && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-emerald-500/40 bg-emerald-500/10 text-xs shrink-0"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ArrowUpCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span className="font-semibold text-[var(--cf-text-primary)]">
+                New version available: v{updateInfo.latestVersion}
+              </span>
+              <span className="text-[var(--cf-text-muted)] hidden sm:inline truncate">
+                (Current: v{updateInfo.currentVersion} · Source: {updateInfo.source})
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {updateInfo.downloadUrl && updateInfo.downloadUrl.startsWith('https://') ? (
+                <a
+                  href={updateInfo.downloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+                >
+                  Get Update
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+                >
+                  Reload Now
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSettingsModal({ open: true, tab: 'updates' })}
+                className="px-2 py-0.5 rounded border border-[var(--cf-border)] text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] transition-colors"
+              >
+                Details
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedUpdateVersion(updateInfo.latestVersion)}
+                aria-label="Dismiss update notification"
+                title="Dismiss"
+                className="p-0.5 rounded text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
       {/* Mobile Tab Switcher */}
       {!isFullscreenEditor && (
         <div className="flex lg:hidden border-b border-[var(--cf-border)] bg-[var(--cf-bg-panel)] px-3 py-1.5 gap-2 shrink-0">
@@ -1092,9 +1150,6 @@ export default function App() {
           const map: Record<string, RuntimeStatus> = {};
           for (const rt of updatedRuntimes) map[rt.languageId] = rt;
           setRuntimes(map);
-          if ((next.updateFeedUrl ?? '') !== (settings.updateFeedUrl ?? '')) {
-            void handleCheckForUpdates(saved.updateFeedUrl);
-          }
         }}
         onResetSettings={async () => {
           const reset = await ideBridge.resetSettings();
