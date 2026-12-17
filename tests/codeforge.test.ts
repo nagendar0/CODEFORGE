@@ -823,5 +823,65 @@ describe('Full Workspace Backup & Companion Loopback Bridge', () => {
   });
 });
 
+describe('Offline Speed & Bridge Short-Circuit Optimization', () => {
+  it('bypasses redundant /api/* network round-trips once browser-builtin mode is active while preserving explicit refresh', async () => {
+    const { ideBridge } = await import('../src/services/bridge');
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
 
+    try {
+      ideBridge.resetConnectionCache();
+      globalThis.fetch = (async () => {
+        fetchCalls += 1;
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'Content-Type': 'text/plain' },
+        });
+      }) as typeof fetch;
 
+      // Initial probe detects static/offline host once
+      const initialRuntimes = await ideBridge.detectRuntimes(false);
+      expect(initialRuntimes.find((r) => r.languageId === 'cpp')?.status).toBe('ready');
+      expect(ideBridge.getBackendMode()).toBe('browser-builtin');
+      expect(fetchCalls).toBe(1);
+
+      // Subsequent calls must short-circuit locally with ZERO extra network calls
+      fetchCalls = 0;
+      const execRes = await ideBridge.executeProgram({
+        jobId: 'offline-fast-cpp',
+        languageId: 'cpp',
+        code: '#include <iostream>\nusing namespace std;\nint main(){ cout << "FAST_OFFLINE\\n"; return 0; }',
+        stdin: '',
+        timeoutMs: 5000,
+      });
+      expect(execRes.status).toBe('succeeded');
+      expect(execRes.stdout.trim()).toBe('FAST_OFFLINE');
+
+      const cachedRuntimes = await ideBridge.detectRuntimes(false);
+      expect(cachedRuntimes.length).toBe(LANGUAGES.length);
+      const settings = await ideBridge.getSettings();
+      expect(settings.defaultLanguage).toBeTruthy();
+      const sysInfo = await ideBridge.getSystemInfo();
+      expect(sysInfo.databasePath).toBeTruthy();
+      const snippets = await ideBridge.listSnippets();
+      expect(Array.isArray(snippets)).toBe(true);
+
+      expect(fetchCalls).toBe(0);
+
+      // Explicit refresh still probes /api/runtimes to reconnect if server returns
+      let refreshedCount = 0;
+      globalThis.fetch = (async () => {
+        refreshedCount += 1;
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'Content-Type': 'text/plain' },
+        });
+      }) as typeof fetch;
+      await ideBridge.detectRuntimes(true);
+      expect(refreshedCount).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      ideBridge.resetConnectionCache();
+    }
+  });
+});

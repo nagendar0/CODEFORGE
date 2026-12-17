@@ -31,6 +31,7 @@ import {
 import {
   isBrowserBuiltinLanguage,
   markBrowserRuntimeDownloaded,
+  prewarmBrowserRuntimes,
 } from './utils/browserRuntime';
 import {
   resolveDirectRuntimeDownload,
@@ -235,40 +236,17 @@ export default function App() {
   }, [isInstalledApp]);
 
   const loadBackendData = useCallback(async (forceRefreshRuntimes = false) => {
-    const results = await Promise.allSettled([
-      ideBridge.getSettings(),
-      ideBridge.detectRuntimes(forceRefreshRuntimes),
-      ideBridge.listSnippets(),
-      ideBridge.listFolders(),
-      ideBridge.getRecentLanguages(),
-      ideBridge.getSystemInfo(),
-    ]);
-
-    const [
-      settingsRes,
-      runtimesRes,
-      snippetsRes,
-      foldersRes,
-      recentsRes,
-      sysInfoRes,
-    ] = results;
-
-    let loadedSettings = loadCachedSettings();
-    if (settingsRes.status === 'fulfilled') {
-      loadedSettings = settingsRes.value;
-      setSettings(loadedSettings);
-      persistCachedSettings(loadedSettings);
-    }
-
-    if (runtimesRes.status === 'fulfilled') {
+    // Probe backend/runtime mode FIRST so subsequent calls in browser-builtin/offline mode
+    // hit localStorage in <1ms without firing doomed /api/* requests.
+    try {
+      const detectedRuntimes = await ideBridge.detectRuntimes(forceRefreshRuntimes);
       const rtMap: Record<string, RuntimeStatus> = {};
-      for (const rt of runtimesRes.value) rtMap[rt.languageId] = rt;
+      for (const rt of detectedRuntimes) rtMap[rt.languageId] = rt;
       setRuntimes(rtMap);
       setBackendStatus('online');
       setBackendMode(ideBridge.getBackendMode());
       setBackendError(null);
-    } else {
-      const reason = runtimesRes.reason;
+    } catch (reason) {
       setBackendStatus('offline');
       setBackendMode('browser-builtin');
       setBackendError(
@@ -276,6 +254,23 @@ export default function App() {
           ? reason.message
           : 'Unable to reach the local compiler backend.',
       );
+    }
+
+    const results = await Promise.allSettled([
+      ideBridge.getSettings(),
+      ideBridge.listSnippets(),
+      ideBridge.listFolders(),
+      ideBridge.getRecentLanguages(),
+      ideBridge.getSystemInfo(),
+    ]);
+
+    const [settingsRes, snippetsRes, foldersRes, recentsRes, sysInfoRes] = results;
+
+    let loadedSettings = loadCachedSettings();
+    if (settingsRes.status === 'fulfilled') {
+      loadedSettings = settingsRes.value;
+      setSettings(loadedSettings);
+      persistCachedSettings(loadedSettings);
     }
 
     if (snippetsRes.status === 'fulfilled') {
@@ -301,8 +296,8 @@ export default function App() {
     if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/ide')) {
       window.history.pushState(null, '', '/ide');
     }
-    if (backendStatus !== 'online' || Object.keys(runtimes).length === 0) {
-      void loadBackendData(true);
+    if (Object.keys(runtimes).length === 0 || backendStatus === 'offline') {
+      void loadBackendData(backendStatus === 'offline');
     }
   }, [backendStatus, runtimes, loadBackendData]);
 
@@ -490,18 +485,42 @@ export default function App() {
     };
   }, []);
 
+  // Prewarm built-in C/C++/Python offline engines during idle time so first run is instant
+  useEffect(() => {
+    if (viewMode !== 'ide') return;
+    let cancelled = false;
+    const warm = () => {
+      if (!cancelled) {
+        prewarmBrowserRuntimes({ includePython: true });
+      }
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const id = w.requestIdleCallback(warm, { timeout: 600 });
+      return () => {
+        cancelled = true;
+        w.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(warm, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [viewMode]);
+
   // Automatically re-check backend on cold-start, return online, or focus when offline
   useEffect(() => {
     if (backendStatus !== 'offline') return;
     const retry = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       void loadBackendData(true);
     };
-    const coldRetry1 = window.setTimeout(() => {
-      if (typeof navigator === 'undefined' || navigator.onLine) retry();
-    }, 2500);
-    const coldRetry2 = window.setTimeout(() => {
-      if (typeof navigator === 'undefined' || navigator.onLine) retry();
-    }, 7000);
+    const coldRetry1 = window.setTimeout(retry, 2500);
+    const coldRetry2 = window.setTimeout(retry, 7000);
     window.addEventListener('online', retry);
     window.addEventListener('focus', retry);
     return () => {
@@ -512,20 +531,41 @@ export default function App() {
     };
   }, [backendStatus, loadBackendData]);
 
-  // Persist open workspace tabs & optional autosave of active snippet
-  useEffect(() => {
+  // Debounced workspace tab persistence so rapid typing never stalls the UI thread
+  const latestTabsPayloadRef = useRef<{ tabs: EditorTab[]; activeTabId: string }>({
+    tabs,
+    activeTabId,
+  });
+  latestTabsPayloadRef.current = { tabs, activeTabId };
+
+  const flushTabsToStorage = useCallback(() => {
     try {
-      const serializableTabs = tabs.map(
+      const current = latestTabsPayloadRef.current;
+      const serializableTabs = current.tabs.map(
         ({ result: _ignoredResult, debugTrace: _ignoredDebug, ...rest }) => rest,
       );
       localStorage.setItem(
         TABS_STORAGE_KEY,
-        JSON.stringify({ tabs: serializableTabs, activeTabId }),
+        JSON.stringify({ tabs: serializableTabs, activeTabId: current.activeTabId }),
       );
     } catch {
       // ignore storage quota
     }
-  }, [tabs, activeTabId]);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(flushTabsToStorage, 250);
+    return () => window.clearTimeout(timer);
+  }, [tabs, activeTabId, flushTabsToStorage]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => flushTabsToStorage();
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      flushTabsToStorage();
+    };
+  }, [flushTabsToStorage]);
 
   const updateTabById = useCallback(
     (tabId: string, updater: (prev: EditorTab) => EditorTab) => {
@@ -593,6 +633,9 @@ export default function App() {
     async (nextId: string) => {
       const lang = LANGUAGE_MAP[nextId];
       if (!lang) return;
+      if (lang.id === 'python') {
+        prewarmBrowserRuntimes({ includePython: true });
+      }
       const targetTabId = activeTab.id;
       updateTabById(targetTabId, (t) => ({
         ...t,
@@ -654,6 +697,7 @@ export default function App() {
       });
       updateTabById(targetTabId, (t) => ({ ...t, debugTrace: trace }));
       setDebugStepByTab((prev) => ({ ...prev, [targetTabId]: 0 }));
+      setBackendMode(ideBridge.getBackendMode());
       setBackendStatus('online');
       setBackendError(null);
       void Promise.all([
@@ -734,12 +778,15 @@ export default function App() {
         customCompilerPath: settings.customPaths[activeLanguage.id],
       });
       updateTabById(targetTabId, (t) => ({ ...t, result: execResult }));
+      const activeMode = ideBridge.getBackendMode();
+      setBackendMode(activeMode);
       setBackendStatus('online');
       setBackendError(null);
       void Promise.all([
         ideBridge.getRecentLanguages(),
         ideBridge.getSystemInfo(),
-        ...(!isRuntimeActive(runtimes[activeLanguage.id]) || execResult.phase === 'validation'
+        ...(activeMode === 'native' &&
+        (!isRuntimeActive(runtimes[activeLanguage.id]) || execResult.phase === 'validation')
           ? [ideBridge.detectRuntimes(true)]
           : []),
       ])

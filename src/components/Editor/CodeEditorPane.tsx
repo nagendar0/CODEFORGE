@@ -166,10 +166,14 @@ export function CodeEditorPane({
 
   useEffect(() => {
     const editor = editorRef.current;
+    if (!editor) return;
+    editor.updateOptions({ glyphMargin: hasSteps });
+  }, [hasSteps]);
+
+  useEffect(() => {
+    const editor = editorRef.current;
     const monacoInstance = monacoRef.current;
     if (!editor || !monacoInstance) return;
-
-    editor.updateOptions({ glyphMargin: hasSteps });
 
     if (!debugDecorationsRef.current) {
       debugDecorationsRef.current = editor.createDecorationsCollection([]);

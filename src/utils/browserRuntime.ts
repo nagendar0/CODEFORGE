@@ -90,6 +90,18 @@ function loadScriptTag(src: string): Promise<void> {
   });
 }
 
+function preloadScriptAsset(src: string): void {
+  if (typeof document === 'undefined') return;
+  if (document.querySelector(`link[rel="preload"][href="${src}"], script[data-cf-runtime="${src}"]`)) {
+    return;
+  }
+  const link = document.createElement('link');
+  link.rel = 'preload';
+  link.as = 'script';
+  link.href = src;
+  document.head.appendChild(link);
+}
+
 async function ensureSkulpt(): Promise<SkulptGlobal> {
   if (typeof window !== 'undefined' && window.Sk?.builtinFiles?.files) {
     return window.Sk;
@@ -97,6 +109,7 @@ async function ensureSkulpt(): Promise<SkulptGlobal> {
   if (skulptLoadPromise) return skulptLoadPromise;
 
   skulptLoadPromise = (async () => {
+    preloadScriptAsset('/runtimes/skulpt-stdlib.js');
     await loadScriptTag('/runtimes/skulpt.min.js');
     await loadScriptTag('/runtimes/skulpt-stdlib.js');
     if (!window.Sk) {
@@ -109,6 +122,15 @@ async function ensureSkulpt(): Promise<SkulptGlobal> {
   });
 
   return skulptLoadPromise;
+}
+
+export function prewarmBrowserRuntimes(options?: { includePython?: boolean }): void {
+  ensureJscppIncludes();
+  if (options?.includePython !== false && typeof window !== 'undefined' && typeof document !== 'undefined') {
+    void ensureSkulpt().catch(() => {
+      // Ignore background prewarm failures (e.g. partial asset cache or headless env)
+    });
+  }
 }
 
 export function isBrowserBuiltinLanguage(languageId: string): boolean {

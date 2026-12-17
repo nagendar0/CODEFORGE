@@ -202,7 +202,7 @@ export interface SystemStorageInfo {
   tempSizeBytes: number;
   platform: string;
   arch: string;
-  backendKind: 'tauri' | 'local-node';
+  backendKind: 'tauri' | 'local-node' | 'browser-builtin';
 }
 
 export interface EditorTab {
