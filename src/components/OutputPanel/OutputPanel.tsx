@@ -22,6 +22,7 @@ import type {
   RuntimeInstallResult,
   RuntimeStatus,
 } from '../../types/ide';
+import { isRuntimeActive } from '../../utils/runtimeStatus';
 
 interface OutputPanelProps {
   language: LanguageDefinition;
@@ -32,6 +33,8 @@ interface OutputPanelProps {
   debugStepIndex: number;
   result: ExecutionResult | null;
   runtime: RuntimeStatus | undefined;
+  backendStatus?: 'checking' | 'online' | 'offline';
+  backendError?: string | null;
   isInstallingRuntime: boolean;
   installResult?: RuntimeInstallResult;
   collapsed: boolean;
@@ -40,6 +43,7 @@ interface OutputPanelProps {
   onExitDebug: () => void;
   onInstallRuntime: (languageId: string) => Promise<RuntimeInstallResult>;
   onOpenRuntimes: () => void;
+  onRetryBackend?: () => void;
 }
 
 export function OutputPanel({
@@ -51,6 +55,8 @@ export function OutputPanel({
   debugStepIndex,
   result,
   runtime,
+  backendStatus = 'online',
+  backendError = null,
   isInstallingRuntime,
   installResult,
   collapsed,
@@ -59,6 +65,7 @@ export function OutputPanel({
   onExitDebug,
   onInstallRuntime,
   onOpenRuntimes,
+  onRetryBackend,
 }: OutputPanelProps) {
   const [activeTab, setActiveTab] = useState<'output' | 'compiler'>('output');
   const [copied, setCopied] = useState(false);
@@ -461,8 +468,29 @@ export function OutputPanel({
                 press <span className="font-mono text-[var(--cf-text-primary)]">Ctrl/Cmd + Enter</span>{' '}
                 to compile and execute locally.
               </p>
-              {runtime &&
-                (runtime.status === 'not_installed' || runtime.status === 'detection_failed') && (
+              {backendStatus === 'offline' && (
+                <div className="p-3 rounded-md border border-amber-500/30 bg-amber-500/10 space-y-2">
+                  <div className="font-medium text-amber-400">
+                    Local compiler server is unreachable
+                  </div>
+                  <p className="text-[var(--cf-text-muted)] leading-relaxed">
+                    {backendError ??
+                      'Code execution requires an active local server (npm start from the Portable Bundle, your active dev server, or the native desktop app).'}
+                  </p>
+                  {onRetryBackend && (
+                    <button
+                      type="button"
+                      onClick={onRetryBackend}
+                      className="px-3 py-1.5 text-xs font-medium rounded bg-sky-600 hover:bg-sky-500 text-white transition-colors"
+                    >
+                      Retry Server Connection
+                    </button>
+                  )}
+                </div>
+              )}
+              {backendStatus !== 'offline' &&
+                runtime &&
+                !isRuntimeActive(runtime) && (
                   <div className="p-3 rounded-md border border-amber-500/30 bg-amber-500/5 space-y-2.5">
                     <div className="font-medium text-amber-400">
                       {language.name} runtime is not installed on this system
@@ -524,7 +552,7 @@ export function OutputPanel({
                   <div>{result.errorMessage}</div>
                   {result.phase === 'validation' &&
                     runtime &&
-                    (runtime.status === 'not_installed' || runtime.status === 'detection_failed') && (
+                    !isRuntimeActive(runtime) && (
                       <div className="flex flex-wrap items-center gap-2 font-sans">
                         <button
                           type="button"

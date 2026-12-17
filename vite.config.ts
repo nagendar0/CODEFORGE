@@ -57,6 +57,11 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 16 * 1024 * 1024,
           runtimeCaching: [
             {
+              urlPattern: ({ url }) =>
+                url.pathname.startsWith('/api/') || url.pathname.startsWith('/downloads/'),
+              handler: 'NetworkOnly',
+            },
+            {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
               options: {

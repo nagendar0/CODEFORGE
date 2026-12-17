@@ -22,7 +22,8 @@ import { TimerBar } from './components/Timer/TimerBar';
 import { BottomToolbar } from './components/Toolbar/BottomToolbar';
 import { LANGUAGE_MAP, LANGUAGES } from './data/languages';
 import { isRunningAsInstalledApp, usePWAInstall } from './hooks/usePWAInstall';
-import { ideBridge } from './services/bridge';
+import { ideBridge, isBackendUnavailableError } from './services/bridge';
+import { isRuntimeActive } from './utils/runtimeStatus';
 import type {
   AppSettings,
   AppUpdateCheckResult,
@@ -86,6 +87,8 @@ export default function App() {
   const [activeTabId, setActiveTabId] = useState<string>('tab-initial-1');
 
   const [runtimes, setRuntimes] = useState<Record<string, RuntimeStatus>>({});
+  const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking');
+  const [backendError, setBackendError] = useState<string | null>(null);
   const [recentLanguageIds, setRecentLanguageIds] = useState<string[]>([]);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
   const [folders, setFolders] = useState<SnippetFolder[]>([]);
@@ -185,12 +188,74 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, [isInstalledApp]);
 
+  const loadBackendData = useCallback(async (forceRefreshRuntimes = false) => {
+    const results = await Promise.allSettled([
+      ideBridge.getSettings(),
+      ideBridge.detectRuntimes(forceRefreshRuntimes),
+      ideBridge.listSnippets(),
+      ideBridge.listFolders(),
+      ideBridge.getRecentLanguages(),
+      ideBridge.getSystemInfo(),
+    ]);
+
+    const [
+      settingsRes,
+      runtimesRes,
+      snippetsRes,
+      foldersRes,
+      recentsRes,
+      sysInfoRes,
+    ] = results;
+
+    let loadedSettings = FALLBACK_SETTINGS;
+    if (settingsRes.status === 'fulfilled') {
+      loadedSettings = settingsRes.value;
+      setSettings(loadedSettings);
+    }
+
+    if (runtimesRes.status === 'fulfilled') {
+      const rtMap: Record<string, RuntimeStatus> = {};
+      for (const rt of runtimesRes.value) rtMap[rt.languageId] = rt;
+      setRuntimes(rtMap);
+      setBackendStatus('online');
+      setBackendError(null);
+    } else {
+      const reason = runtimesRes.reason;
+      setBackendStatus('offline');
+      setBackendError(
+        reason instanceof Error
+          ? reason.message
+          : 'Unable to reach the local compiler backend.',
+      );
+    }
+
+    if (snippetsRes.status === 'fulfilled') {
+      setSnippets(snippetsRes.value);
+    }
+    if (foldersRes.status === 'fulfilled') {
+      setFolders(foldersRes.value);
+    }
+    if (recentsRes.status === 'fulfilled') {
+      setRecentLanguageIds(recentsRes.value.length > 0 ? recentsRes.value : ['cpp', 'python']);
+    } else {
+      setRecentLanguageIds((prev) => (prev.length > 0 ? prev : ['cpp', 'python']));
+    }
+    if (sysInfoRes.status === 'fulfilled') {
+      setSystemInfo(sysInfoRes.value);
+    }
+
+    return loadedSettings;
+  }, []);
+
   const openIdeView = useCallback(() => {
     setViewMode('ide');
     if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/ide')) {
       window.history.pushState(null, '', '/ide');
     }
-  }, []);
+    if (backendStatus !== 'online' || Object.keys(runtimes).length === 0) {
+      void loadBackendData(true);
+    }
+  }, [backendStatus, runtimes, loadBackendData]);
 
   const openLandingView = useCallback(() => {
     if (isInstalledApp) return;
@@ -200,78 +265,58 @@ export default function App() {
     }
   }, [isInstalledApp]);
 
-  // Initial offline bootstrap from local SQLite / runtime detector
+  const openRuntimesModal = useCallback(() => {
+    setSettingsModal({ open: true, tab: 'runtimes' });
+    if (Object.keys(runtimes).length === 0 || backendStatus === 'offline') {
+      void loadBackendData(true);
+    }
+  }, [runtimes, backendStatus, loadBackendData]);
+
+  // Initial offline bootstrap from local SQLite / runtime detector + saved tabs
   useEffect(() => {
     let cancelled = false;
 
     async function bootstrap() {
-      try {
-        const [loadedSettings, loadedRuntimes, loadedSnippets, loadedFolders, loadedRecent, info] =
-          await Promise.all([
-            ideBridge.getSettings(),
-            ideBridge.detectRuntimes(false),
-            ideBridge.listSnippets(),
-            ideBridge.listFolders(),
-            ideBridge.getRecentLanguages(),
-            ideBridge.getSystemInfo(),
-          ]);
-        if (cancelled) return;
-
-        setSettings(loadedSettings);
-        const rtMap: Record<string, RuntimeStatus> = {};
-        for (const rt of loadedRuntimes) rtMap[rt.languageId] = rt;
-        setRuntimes(rtMap);
-        setSnippets(loadedSnippets);
-        setFolders(loadedFolders);
-        setRecentLanguageIds(loadedRecent.length > 0 ? loadedRecent : ['cpp', 'python']);
-        setSystemInfo(info);
-        void ideBridge
-          .checkForUpdates()
-          .then((u) => {
-            if (!cancelled) setUpdateInfo(u);
-          })
-          .catch(() => {
-            // non-fatal update check
-          });
-
-        const rawTabs = localStorage.getItem(TABS_STORAGE_KEY);
-        if (rawTabs) {
-          try {
-            const parsed = JSON.parse(rawTabs) as {
-              tabs?: Partial<EditorTab>[];
-              activeTabId?: string;
-            };
-            const validTabs = (parsed.tabs ?? [])
-              .filter((t): t is Partial<EditorTab> & { id: string; languageId: string } =>
-                Boolean(t && t.id && t.languageId && LANGUAGE_MAP[t.languageId]),
-              )
-              .map((t, i) =>
-                createTab(typeof t.index === 'number' ? t.index : i + 1, t.languageId, {
-                  id: t.id,
-                  code: typeof t.code === 'string' ? t.code : LANGUAGE_MAP[t.languageId].starterCode,
-                  stdin: typeof t.stdin === 'string' ? t.stdin : LANGUAGE_MAP[t.languageId].sampleInput,
-                  savedCodeSnapshot:
-                    typeof t.savedCodeSnapshot === 'string'
-                      ? t.savedCodeSnapshot
-                      : LANGUAGE_MAP[t.languageId].starterCode,
-                  activeSnippetId: t.activeSnippetId ?? null,
-                  result: null,
-                }),
-              );
-            if (validTabs.length > 0) {
-              setTabs(validTabs);
-              setActiveTabId(
-                validTabs.some((t) => t.id === parsed.activeTabId)
-                  ? parsed.activeTabId!
-                  : validTabs[0].id,
-              );
-              return;
-            }
-          } catch {
-            // ignore corrupted tab storage
+      let restoredFromStorage = false;
+      const rawTabs = localStorage.getItem(TABS_STORAGE_KEY);
+      if (rawTabs) {
+        try {
+          const parsed = JSON.parse(rawTabs) as {
+            tabs?: Partial<EditorTab>[];
+            activeTabId?: string;
+          };
+          const validTabs = (parsed.tabs ?? [])
+            .filter((t): t is Partial<EditorTab> & { id: string; languageId: string } =>
+              Boolean(t && t.id && t.languageId && LANGUAGE_MAP[t.languageId]),
+            )
+            .map((t, i) =>
+              createTab(typeof t.index === 'number' ? t.index : i + 1, t.languageId, {
+                id: t.id,
+                code: typeof t.code === 'string' ? t.code : LANGUAGE_MAP[t.languageId].starterCode,
+                stdin: typeof t.stdin === 'string' ? t.stdin : LANGUAGE_MAP[t.languageId].sampleInput,
+                savedCodeSnapshot:
+                  typeof t.savedCodeSnapshot === 'string'
+                    ? t.savedCodeSnapshot
+                    : LANGUAGE_MAP[t.languageId].starterCode,
+                activeSnippetId: t.activeSnippetId ?? null,
+                result: null,
+              }),
+            );
+          if (validTabs.length > 0) {
+            setTabs(validTabs);
+            setActiveTabId(
+              validTabs.some((t) => t.id === parsed.activeTabId)
+                ? parsed.activeTabId!
+                : validTabs[0].id,
+            );
+            restoredFromStorage = true;
           }
+        } catch {
+          // ignore corrupted tab storage
         }
+      }
 
+      if (!restoredFromStorage) {
         const rawDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
         if (rawDraft) {
           try {
@@ -289,19 +334,31 @@ export default function App() {
               });
               setTabs([migrated]);
               setActiveTabId(migrated.id);
-              return;
+              restoredFromStorage = true;
             }
           } catch {
             // ignore corrupted draft
           }
         }
+      }
 
+      const loadedSettings = await loadBackendData(false);
+      if (cancelled) return;
+
+      void ideBridge
+        .checkForUpdates()
+        .then((u) => {
+          if (!cancelled) setUpdateInfo(u);
+        })
+        .catch(() => {
+          // non-fatal update check
+        });
+
+      if (!restoredFromStorage) {
         const defLang = LANGUAGE_MAP[loadedSettings.defaultLanguage] ?? LANGUAGE_MAP.cpp;
         const fresh = createTab(1, defLang.id, { id: 'tab-initial-1' });
         setTabs([fresh]);
         setActiveTabId(fresh.id);
-      } catch (err) {
-        console.error('Bootstrap error:', err);
       }
     }
 
@@ -309,7 +366,21 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [loadBackendData]);
+
+  // Automatically re-check backend when returning online or refocusing if previously offline
+  useEffect(() => {
+    if (backendStatus !== 'offline') return;
+    const retry = () => {
+      void loadBackendData(true);
+    };
+    window.addEventListener('online', retry);
+    window.addEventListener('focus', retry);
+    return () => {
+      window.removeEventListener('online', retry);
+      window.removeEventListener('focus', retry);
+    };
+  }, [backendStatus, loadBackendData]);
 
   // Persist open workspace tabs & optional autosave of active snippet
   useEffect(() => {
@@ -453,6 +524,8 @@ export default function App() {
       });
       updateTabById(targetTabId, (t) => ({ ...t, debugTrace: trace }));
       setDebugStepByTab((prev) => ({ ...prev, [targetTabId]: 0 }));
+      setBackendStatus('online');
+      setBackendError(null);
       void Promise.all([
         ideBridge.getRecentLanguages(),
         ideBridge.getSystemInfo(),
@@ -465,6 +538,12 @@ export default function App() {
           // non-fatal background refresh
         });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Debug failed.';
+      const backendDown = isBackendUnavailableError(err);
+      if (backendDown) {
+        setBackendStatus('offline');
+        setBackendError(msg);
+      }
       updateTabById(targetTabId, (t) => ({
         ...t,
         debugTrace: {
@@ -475,12 +554,12 @@ export default function App() {
           totalSteps: 0,
           truncatedTrace: false,
           stdout: '',
-          stderr: err instanceof Error ? err.message : 'Debug trace failed.',
+          stderr: backendDown ? '' : msg,
           compileOutput: '',
           exitCode: null,
           durationMs: 0,
           runtimeUsed: null,
-          errorMessage: err instanceof Error ? err.message : 'Debug failed.',
+          errorMessage: msg,
         },
       }));
       setDebugStepByTab((prev) => ({ ...prev, [targetTabId]: 0 }));
@@ -524,34 +603,50 @@ export default function App() {
         customCompilerPath: settings.customPaths[activeLanguage.id],
       });
       updateTabById(targetTabId, (t) => ({ ...t, result: execResult }));
+      setBackendStatus('online');
+      setBackendError(null);
       void Promise.all([
         ideBridge.getRecentLanguages(),
         ideBridge.getSystemInfo(),
+        ...(!isRuntimeActive(runtimes[activeLanguage.id]) || execResult.phase === 'validation'
+          ? [ideBridge.detectRuntimes(true)]
+          : []),
       ])
-        .then(([recents, info]) => {
+        .then(([recents, info, refreshedRuntimes]) => {
           setRecentLanguageIds(recents.length > 0 ? recents : ['cpp', 'python']);
           setSystemInfo(info);
+          if (Array.isArray(refreshedRuntimes)) {
+            const rtMap: Record<string, RuntimeStatus> = {};
+            for (const rt of refreshedRuntimes) rtMap[rt.languageId] = rt;
+            setRuntimes(rtMap);
+          }
         })
         .catch(() => {
           // non-fatal background refresh
         });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Execution failed.';
+      const backendDown = isBackendUnavailableError(err);
+      if (backendDown) {
+        setBackendStatus('offline');
+        setBackendError(msg);
+      }
       updateTabById(targetTabId, (t) => ({
         ...t,
         result: {
           jobId,
           languageId: activeLanguage.id,
           status: 'runtime_error',
-          phase: 'run',
+          phase: backendDown ? 'validation' : 'run',
           stdout: '',
-          stderr: err instanceof Error ? err.message : 'Execution request failed.',
+          stderr: backendDown ? '' : msg,
           compileOutput: '',
           exitCode: null,
           durationMs: 0,
           compileDurationMs: 0,
           truncated: false,
           runtimeUsed: null,
-          errorMessage: err instanceof Error ? err.message : 'Execution failed.',
+          errorMessage: msg,
         },
       }));
     } finally {
@@ -568,6 +663,7 @@ export default function App() {
     settings.defaultTimeoutMs,
     settings.customPaths,
     updateTabById,
+    runtimes,
   ]);
 
   const handleStop = useCallback(async () => {
@@ -714,6 +810,7 @@ export default function App() {
     <LanguageSelector
       selectedLanguageId={languageId}
       runtimes={runtimes}
+      backendStatus={backendStatus}
       recentLanguageIds={recentLanguageIds}
       onSelect={handleSelectLanguage}
     />
@@ -723,6 +820,7 @@ export default function App() {
     <BottomToolbar
       language={activeLanguage}
       runtime={runtimes[activeLanguage.id]}
+      backendStatus={backendStatus}
       isRunning={isRunning}
       isDebugging={isDebugging}
       isDebugActive={Boolean(activeDebugTrace)}
@@ -732,7 +830,7 @@ export default function App() {
       onDebug={handleDebug}
       onStop={handleStop}
       onSaveSnippet={() => setSnippetsOpen(true)}
-      onOpenRuntimes={() => setSettingsModal({ open: true, tab: 'runtimes' })}
+      onOpenRuntimes={openRuntimesModal}
     />
   );
 
@@ -788,7 +886,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setSettingsModal({ open: true, tab: 'runtimes' })}
+            onClick={openRuntimesModal}
             className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] transition-colors whitespace-nowrap shrink-0"
           >
             <Terminal className="w-3.5 h-3.5" />
@@ -1095,6 +1193,8 @@ export default function App() {
                 debugStepIndex={activeDebugStepIndex}
                 result={result}
                 runtime={runtimes[activeLanguage.id]}
+                backendStatus={backendStatus}
+                backendError={backendError}
                 isInstallingRuntime={installingLanguageId === activeLanguage.id}
                 installResult={installResults[activeLanguage.id]}
                 collapsed={outputCollapsed}
@@ -1102,7 +1202,8 @@ export default function App() {
                 onClear={() => updateTabById(activeTab.id, (t) => ({ ...t, result: null }))}
                 onExitDebug={handleExitDebug}
                 onInstallRuntime={handleInstallRuntime}
-                onOpenRuntimes={() => setSettingsModal({ open: true, tab: 'runtimes' })}
+                onOpenRuntimes={openRuntimesModal}
+                onRetryBackend={() => void loadBackendData(true)}
               />
             </div>
           </section>
@@ -1217,6 +1318,8 @@ export default function App() {
         initialTab={settingsModal.tab}
         settings={settings}
         runtimes={runtimes}
+        backendStatus={backendStatus}
+        backendError={backendError}
         systemInfo={systemInfo}
         installingLanguageId={installingLanguageId}
         installResults={installResults}
@@ -1240,6 +1343,8 @@ export default function App() {
           const map: Record<string, RuntimeStatus> = {};
           for (const rt of updatedRuntimes) map[rt.languageId] = rt;
           setRuntimes(map);
+          setBackendStatus('online');
+          setBackendError(null);
         }}
         onResetSettings={async () => {
           const reset = await ideBridge.resetSettings();
@@ -1247,10 +1352,19 @@ export default function App() {
           return reset;
         }}
         onRefreshRuntimes={async () => {
-          const updatedRuntimes = await ideBridge.detectRuntimes(true);
-          const map: Record<string, RuntimeStatus> = {};
-          for (const rt of updatedRuntimes) map[rt.languageId] = rt;
-          setRuntimes(map);
+          try {
+            const updatedRuntimes = await ideBridge.detectRuntimes(true);
+            const map: Record<string, RuntimeStatus> = {};
+            for (const rt of updatedRuntimes) map[rt.languageId] = rt;
+            setRuntimes(map);
+            setBackendStatus('online');
+            setBackendError(null);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Unable to reach compiler server.';
+            setBackendStatus('offline');
+            setBackendError(msg);
+            throw err;
+          }
         }}
         onInstallRuntime={handleInstallRuntime}
         onCheckForUpdates={handleCheckForUpdates}

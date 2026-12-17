@@ -11,10 +11,12 @@ import {
   Square,
 } from 'lucide-react';
 import type { ExecutionResult, LanguageDefinition, RuntimeStatus } from '../../types/ide';
+import { isRuntimeActive } from '../../utils/runtimeStatus';
 
 interface BottomToolbarProps {
   language: LanguageDefinition;
   runtime: RuntimeStatus | undefined;
+  backendStatus?: 'checking' | 'online' | 'offline';
   isRunning: boolean;
   isDebugging: boolean;
   isDebugActive: boolean;
@@ -30,6 +32,7 @@ interface BottomToolbarProps {
 export function BottomToolbar({
   language,
   runtime,
+  backendStatus = 'online',
   isRunning,
   isDebugging,
   isDebugActive,
@@ -102,7 +105,14 @@ export function BottomToolbar({
     }
   };
 
-  const runtimeReady = runtime?.status === 'ready' || runtime?.status === 'installed';
+  const runtimeReady = isRuntimeActive(runtime);
+  const runtimeLabel = runtimeReady
+    ? runtime?.detectedBinary ?? 'Ready'
+    : !runtime && backendStatus === 'checking'
+      ? 'Checking...'
+      : backendStatus === 'offline'
+        ? 'Server Offline'
+        : 'Runtime Missing';
 
   return (
     <div className="flex items-center justify-between gap-3 px-3 py-2 border-t border-[var(--cf-border)] bg-[var(--cf-bg-panel)] shrink-0">
@@ -120,18 +130,20 @@ export function BottomToolbar({
           title={
             runtime?.version
               ? `${runtime.detectedBinary ?? language.name}: ${runtime.version}`
-              : runtime?.missingDependency ?? 'Inspect runtimes'
+              : backendStatus === 'offline'
+                ? 'Local compiler server is unreachable from this window. Click to inspect runtime status.'
+                : runtime?.missingDependency ?? 'Inspect runtimes'
           }
           className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] hover:bg-[var(--cf-bg-elevated)] text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
             runtimeReady
-              ? 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
-              : 'text-amber-400 border-amber-500/40'
+              ? 'text-emerald-400 border-emerald-500/30 hover:border-emerald-500/50'
+              : !runtime && backendStatus === 'checking'
+                ? 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                : 'text-amber-400 border-amber-500/40'
           }`}
         >
           <Cpu className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">
-            {runtimeReady ? runtime?.detectedBinary ?? 'Ready' : 'Runtime Missing'}
-          </span>
+          <span className="hidden sm:inline">{runtimeLabel}</span>
         </button>
 
         <button

@@ -505,6 +505,20 @@ describe('Desktop Download Packages & Endpoints', () => {
 
       const invalidRes = await fetch(`${baseUrl}/api/download/package/unknown-os`);
       expect(invalidRes.status).toBe(404);
+
+      const runtimesRes = await fetch(`${baseUrl}/api/runtimes?refresh=1`);
+      expect(runtimesRes.status).toBe(200);
+      expect(runtimesRes.headers.get('cache-control')).toContain('no-store');
+      const runtimesJson = (await runtimesRes.json()) as {
+        runtimes: Array<{ languageId: string; status: string; resolvedPath: string | null }>;
+      };
+      expect(runtimesJson.runtimes.length).toBe(LANGUAGES.length);
+      const cppRt = runtimesJson.runtimes.find((r) => r.languageId === 'cpp');
+      const pyRt = runtimesJson.runtimes.find((r) => r.languageId === 'python');
+      expect(cppRt?.status).toBe('ready');
+      expect(cppRt?.resolvedPath).toBeTruthy();
+      expect(pyRt?.status).toBe('ready');
+      expect(pyRt?.resolvedPath).toBeTruthy();
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) =>
@@ -515,4 +529,38 @@ describe('Desktop Download Packages & Endpoints', () => {
   });
 });
 
+describe('Bridge Runtime Status Normalization', () => {
+  it('normalizes snake_case, active statuses, and fills missing languages without staying Checking', async () => {
+    const { isRuntimeActive, normalizeRuntimeList } = await import(
+      '../src/utils/runtimeStatus'
+    );
 
+    const normalized = normalizeRuntimeList([
+      {
+        language_id: 'cpp',
+        status: 'active',
+        detected_binary: 'g++',
+        resolved_path: '/usr/bin/g++',
+        version: 'g++ 12.2.0',
+      },
+      {
+        languageId: 'python',
+        status: 'Installed',
+        detectedBinary: 'python3',
+        resolvedPath: '/usr/bin/python3',
+      },
+    ]);
+
+    expect(normalized.length).toBe(LANGUAGES.length);
+    const byId = Object.fromEntries(normalized.map((r) => [r.languageId, r]));
+    expect(isRuntimeActive(byId.cpp)).toBe(true);
+    expect(byId.cpp.status).toBe('ready');
+    expect(byId.cpp.resolvedPath).toBe('/usr/bin/g++');
+    expect(isRuntimeActive(byId.python)).toBe(true);
+    expect(byId.python.status).toBe('installed');
+    expect(byId.rust.status).toBe('not_installed');
+
+    expect(() => normalizeRuntimeList({ runtimes: [] })).toThrow();
+    expect(() => normalizeRuntimeList({})).toThrow();
+  });
+});

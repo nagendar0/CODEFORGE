@@ -53,11 +53,13 @@ export function createApp(dbPath?: string) {
   }
 
   app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, mode: 'local-node', platform: process.platform });
   });
 
   app.get('/api/runtimes', async (req, res) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
       const settings = db.getSettings();
       const runtimes = await detector.detectAll(settings.customPaths, refresh);

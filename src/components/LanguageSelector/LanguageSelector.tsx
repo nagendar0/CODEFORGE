@@ -2,10 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Clock, Search, X } from 'lucide-react';
 import { LANGUAGE_CATEGORIES, LANGUAGES, searchLanguages } from '../../data/languages';
 import type { LanguageCategory, LanguageDefinition, RuntimeStatus } from '../../types/ide';
+import { isRuntimeActive } from '../../utils/runtimeStatus';
 
 interface LanguageSelectorProps {
   selectedLanguageId: string;
   runtimes: Record<string, RuntimeStatus>;
+  backendStatus?: 'checking' | 'online' | 'offline';
   recentLanguageIds: string[];
   onSelect: (languageId: string) => void;
 }
@@ -13,6 +15,7 @@ interface LanguageSelectorProps {
 export function LanguageSelector({
   selectedLanguageId,
   runtimes,
+  backendStatus = 'online',
   recentLanguageIds,
   onSelect,
 }: LanguageSelectorProps) {
@@ -30,21 +33,14 @@ export function LanguageSelector({
   );
 
   const installedCount = useMemo(
-    () =>
-      LANGUAGES.filter((l) => {
-        const st = runtimes[l.id]?.status;
-        return st === 'ready' || st === 'installed';
-      }).length,
+    () => LANGUAGES.filter((l) => isRuntimeActive(runtimes[l.id])).length,
     [runtimes],
   );
 
   const filteredLanguages = useMemo(() => {
     const base =
       category === 'installed'
-        ? searchLanguages(query, 'all').filter((l) => {
-            const st = runtimes[l.id]?.status;
-            return st === 'ready' || st === 'installed';
-          })
+        ? searchLanguages(query, 'all').filter((l) => isRuntimeActive(runtimes[l.id]))
         : searchLanguages(query, category);
 
     if (query.trim()) return base;
@@ -53,10 +49,8 @@ export function LanguageSelector({
       const aBuiltin = a.builtin ? 1 : 0;
       const bBuiltin = b.builtin ? 1 : 0;
       if (aBuiltin !== bBuiltin) return bBuiltin - aBuiltin;
-      const aReady =
-        runtimes[a.id]?.status === 'ready' || runtimes[a.id]?.status === 'installed' ? 1 : 0;
-      const bReady =
-        runtimes[b.id]?.status === 'ready' || runtimes[b.id]?.status === 'installed' ? 1 : 0;
+      const aReady = isRuntimeActive(runtimes[a.id]) ? 1 : 0;
+      const bReady = isRuntimeActive(runtimes[b.id]) ? 1 : 0;
       return bReady - aReady;
     });
   }, [query, category, runtimes]);
@@ -132,25 +126,23 @@ export function LanguageSelector({
 
   const renderStatusLabel = (lang: LanguageDefinition) => {
     const rt = runtimes[lang.id];
-    if (!rt) return <span className="text-[var(--cf-text-muted)]">Checking</span>;
-    if (rt.status === 'ready') {
+    if (isRuntimeActive(rt)) {
       return (
         <span className="text-emerald-400">
           {lang.builtin ? 'Built-in · Ready' : 'Ready'}
         </span>
       );
     }
-    if (rt.status === 'installed') {
-      return (
-        <span className="text-emerald-400">
-          {lang.builtin ? 'Built-in · Installed' : 'Installed'}
-        </span>
-      );
-    }
-    if (rt.status === 'detection_failed') {
+    if (rt?.status === 'detection_failed') {
       return <span className="text-amber-400">Check path</span>;
     }
-    return <span className="text-[var(--cf-text-muted)]">Not installed</span>;
+    if (rt || backendStatus === 'online') {
+      return <span className="text-[var(--cf-text-muted)]">Not installed</span>;
+    }
+    if (backendStatus === 'offline') {
+      return <span className="text-amber-400">Server offline</span>;
+    }
+    return <span className="text-[var(--cf-text-muted)]">Checking</span>;
   };
 
   const activeRuntime = runtimes[selectedLang.id];
@@ -169,8 +161,23 @@ export function LanguageSelector({
         <span className="text-xs text-[var(--cf-text-muted)] font-mono">
           {selectedLang.extension}
         </span>
-        <span className="text-xs text-[var(--cf-text-muted)] hidden sm:inline">
-          · {activeRuntime?.status === 'ready' || activeRuntime?.status === 'installed' ? 'Ready' : activeRuntime?.status === 'not_installed' ? 'Missing' : 'Checking'}
+        <span
+          className={`text-xs hidden sm:inline ${
+            isRuntimeActive(activeRuntime)
+              ? 'text-emerald-400'
+              : 'text-[var(--cf-text-muted)]'
+          }`}
+        >
+          ·{' '}
+          {isRuntimeActive(activeRuntime)
+            ? 'Ready'
+            : activeRuntime?.status === 'detection_failed'
+              ? 'Check path'
+              : activeRuntime || backendStatus === 'online'
+                ? 'Missing'
+                : backendStatus === 'offline'
+                  ? 'Offline'
+                  : 'Checking'}
         </span>
         <ChevronDown className="w-3.5 h-3.5 text-[var(--cf-text-muted)]" />
       </button>

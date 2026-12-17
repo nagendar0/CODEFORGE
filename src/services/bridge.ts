@@ -11,9 +11,13 @@ import type {
   SnippetFolder,
   SystemStorageInfo,
 } from '../types/ide';
+import { normalizeRuntimeList, normalizeRuntimeStatus } from '../utils/runtimeStatus';
 
 function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  return (
+    typeof window !== 'undefined' &&
+    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
+  );
 }
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -21,14 +25,91 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
   return invoke<T>(cmd, args);
 }
 
-async function httpJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
-  const data = await res.json();
+export class BackendUnavailableError extends Error {
+  public readonly isBackendUnavailable = true;
+  public readonly statusCode: number;
+
+  constructor(message: string, statusCode = 0) {
+    super(message);
+    this.name = 'BackendUnavailableError';
+    this.statusCode = statusCode;
+  }
+}
+
+export function isBackendUnavailableError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'isBackendUnavailable' in err &&
+      (err as { isBackendUnavailable?: unknown }).isBackendUnavailable === true,
+  );
+}
+
+async function httpJson<T>(
+  url: string,
+  options?: RequestInit,
+  timeoutMs = 12_000,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer =
+    typeof window !== 'undefined' && timeoutMs > 0
+      ? window.setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      ...options,
+    });
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    throw new BackendUnavailableError(
+      isTimeout
+        ? 'Local compiler server timed out while responding. Ensure CodeForge is running locally or open the desktop app.'
+        : 'Unable to reach the local compiler server. Start CodeForge locally (npm start) or open the native desktop app to compile and run code.',
+      0,
+    );
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+    }
+  }
+
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  const looksLikeJson = trimmed.startsWith('{') || trimmed.startsWith('[');
+
+  if (!looksLikeJson) {
+    if (
+      res.status === 404 ||
+      res.status === 502 ||
+      res.status === 503 ||
+      /the page could not be found|<!doctype html|<html/i.test(trimmed)
+    ) {
+      throw new BackendUnavailableError(
+        'The local compiler backend is unavailable on this host (HTTP ' +
+          res.status +
+          '). Open CodeForge from your active dev server, run locally via the Portable Bundle (npm start), or use the native desktop app.',
+        res.status,
+      );
+    }
+    throw new Error(trimmed.slice(0, 200) || `Server returned non-JSON response (${res.status})`);
+  }
+
+  let data: unknown;
+  try {
+    data = JSON.parse(trimmed);
+  } catch {
+    throw new Error(`Invalid JSON response from server (${res.status})`);
+  }
+
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+    throw new Error(
+      (data as { error?: string })?.error || `Request failed (${res.status})`,
+    );
   }
   return data as T;
 }
@@ -40,17 +121,20 @@ export const ideBridge = {
 
   async detectRuntimes(refresh = false): Promise<RuntimeStatus[]> {
     if (isTauriRuntime()) {
-      return tauriInvoke<RuntimeStatus[]>('detect_runtimes', { refresh });
+      const raw = await tauriInvoke<unknown>('detect_runtimes', { refresh });
+      return normalizeRuntimeList(raw);
     }
-    const data = await httpJson<{ runtimes: RuntimeStatus[] }>(
+    const data = await httpJson<unknown>(
       `/api/runtimes${refresh ? '?refresh=1' : ''}`,
     );
-    return data.runtimes;
+    return normalizeRuntimeList(data);
   },
 
   async installRuntime(languageId: string): Promise<RuntimeInstallResult> {
     if (isTauriRuntime()) {
-      return tauriInvoke<RuntimeInstallResult>('install_runtime', { languageId });
+      const res = await tauriInvoke<RuntimeInstallResult>('install_runtime', { languageId });
+      const normalized = normalizeRuntimeStatus(res.runtime);
+      return normalized ? { ...res, runtime: normalized } : res;
     }
     const data = await httpJson<{ installResult: RuntimeInstallResult }>(
       '/api/runtimes/install',
@@ -58,26 +142,38 @@ export const ideBridge = {
         method: 'POST',
         body: JSON.stringify({ languageId }),
       },
+      300_000,
     );
-    return data.installResult;
+    const normalized = normalizeRuntimeStatus(data.installResult?.runtime);
+    return normalized
+      ? { ...data.installResult, runtime: normalized }
+      : data.installResult;
   },
 
   async executeProgram(request: ExecutionRequest): Promise<ExecutionResult> {
     if (isTauriRuntime()) {
       return tauriInvoke<ExecutionResult>('execute_program', { request });
     }
-    const data = await httpJson<{ result: ExecutionResult }>('/api/execute', {
-      method: 'POST',
-      body: JSON.stringify(request),
-    });
+    const data = await httpJson<{ result: ExecutionResult }>(
+      '/api/execute',
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+      },
+      90_000,
+    );
     return data.result;
   },
 
   async debugProgram(request: ExecutionRequest): Promise<DebugTraceResult> {
-    const data = await httpJson<{ trace: DebugTraceResult }>('/api/debug', {
-      method: 'POST',
-      body: JSON.stringify(request),
-    });
+    const data = await httpJson<{ trace: DebugTraceResult }>(
+      '/api/debug',
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+      },
+      90_000,
+    );
     return data.trace;
   },
 

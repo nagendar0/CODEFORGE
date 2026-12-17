@@ -26,12 +26,15 @@ import type {
   ThemeMode,
 } from '../../types/ide';
 import { EDITOR_FONT_OPTIONS, findFontOption } from '../../utils/editorFonts';
+import { isRuntimeActive } from '../../utils/runtimeStatus';
 
 interface SettingsModalProps {
   open: boolean;
   initialTab: 'settings' | 'runtimes' | 'updates';
   settings: AppSettings;
   runtimes: Record<string, RuntimeStatus>;
+  backendStatus?: 'checking' | 'online' | 'offline';
+  backendError?: string | null;
   systemInfo: SystemStorageInfo | null;
   installingLanguageId: string | null;
   installResults: Record<string, RuntimeInstallResult>;
@@ -52,6 +55,8 @@ export function SettingsModal({
   initialTab,
   settings,
   runtimes,
+  backendStatus = 'online',
+  backendError = null,
   systemInfo,
   installingLanguageId,
   installResults,
@@ -122,6 +127,8 @@ export function SettingsModal({
     try {
       await onRefreshRuntimes();
       setNotice('Runtime detection refreshed.');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to reach compiler server.');
     } finally {
       setRefreshing(false);
     }
@@ -144,16 +151,12 @@ export function SettingsModal({
     const aBuiltin = a.builtin ? 1 : 0;
     const bBuiltin = b.builtin ? 1 : 0;
     if (aBuiltin !== bBuiltin) return bBuiltin - aBuiltin;
-    const aReady =
-      runtimes[a.id]?.status === 'ready' || runtimes[a.id]?.status === 'installed' ? 1 : 0;
-    const bReady =
-      runtimes[b.id]?.status === 'ready' || runtimes[b.id]?.status === 'installed' ? 1 : 0;
+    const aReady = isRuntimeActive(runtimes[a.id]) ? 1 : 0;
+    const bReady = isRuntimeActive(runtimes[b.id]) ? 1 : 0;
     return bReady - aReady;
   });
 
-  const installedCount = Object.values(runtimes).filter(
-    (r) => r.status === 'ready' || r.status === 'installed',
-  ).length;
+  const installedCount = Object.values(runtimes).filter((r) => isRuntimeActive(r)).length;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-[1px]">
@@ -565,15 +568,30 @@ export function SettingsModal({
                 </button>
               </div>
 
+              {backendStatus === 'offline' && (
+                <div className="p-3 rounded-md border border-amber-500/40 bg-amber-500/10 text-xs space-y-2">
+                  <div className="flex items-center gap-2 font-semibold text-amber-400">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>Local compiler server unreachable</span>
+                  </div>
+                  <p className="text-[var(--cf-text-muted)] leading-relaxed">
+                    {backendError ??
+                      'CodeForge cannot detect or install local compilers without an active local Node/Tauri backend. Run locally via the Portable Bundle (npm start), use the native desktop app, or open your active dev session.'}
+                  </p>
+                </div>
+              )}
+
               <div className="divide-y divide-[var(--cf-border)] border border-[var(--cf-border)] rounded-md overflow-hidden">
                 {filteredLanguages.map((lang) => {
                   const rt = runtimes[lang.id];
-                  const isReady = rt?.status === 'ready' || rt?.status === 'installed';
+                  const isReady = isRuntimeActive(rt);
                   const isFailed = rt?.status === 'detection_failed';
                   const isInstalling = installingLanguageId === lang.id;
                   const installRes = installResults[lang.id];
                   const pathOpen = expandedPathId === lang.id;
                   const logOpen = expandedLogId === lang.id;
+                  const canShowInstall =
+                    !isReady && (Boolean(rt) || backendStatus === 'online');
                   return (
                     <div key={lang.id} className="p-3 bg-[var(--cf-bg-app)]/50 space-y-2.5">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -598,8 +616,13 @@ export function SettingsModal({
                             {isInstalling
                               ? `Installing ${lang.name} toolchain...`
                               : isReady
-                                ? `${rt.version ?? 'Detected'} (${rt.resolvedPath ?? ''})`
-                                : rt?.missingDependency ?? 'Checking...'}
+                                ? `${rt?.version ?? 'Detected'} (${rt?.resolvedPath ?? ''})`
+                                : rt?.missingDependency ??
+                                  (backendStatus === 'offline'
+                                    ? 'Compiler server offline on this host'
+                                    : backendStatus === 'online'
+                                      ? `Missing runtime: ${lang.binaries.join(' or ')}`
+                                      : 'Checking...')}
                           </div>
                         </div>
 
@@ -614,13 +637,15 @@ export function SettingsModal({
                               <AlertTriangle className="w-3.5 h-3.5" />
                               <span>Path Invalid</span>
                             </span>
-                          ) : rt ? (
+                          ) : rt || backendStatus === 'online' ? (
                             <span className="text-xs text-[var(--cf-text-muted)]">Not installed</span>
+                          ) : backendStatus === 'offline' ? (
+                            <span className="text-xs text-amber-400">Server offline</span>
                           ) : (
                             <span className="text-xs text-[var(--cf-text-muted)]">Checking...</span>
                           )}
 
-                          {rt && !isReady && (
+                          {canShowInstall && (
                             <button
                               type="button"
                               disabled={installingLanguageId !== null}

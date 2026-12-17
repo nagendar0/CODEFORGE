@@ -2,11 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { LANGUAGES } from '../src/data/languages';
+import { LANGUAGE_MAP, LANGUAGES } from '../src/data/languages';
 import type { LanguageDefinition, RuntimeStatus } from '../src/types/ide';
-
-const execFileAsync = promisify(execFile);
 
 const VERSION_FLAG_OVERRIDES: Record<string, string[]> = {
   java: ['-version'],
@@ -18,6 +15,37 @@ const VERSION_FLAG_OVERRIDES: Record<string, string[]> = {
   kotlinc: ['-version'],
 };
 
+const WINDOWS_STORE_PYTHON_MSG = /Python was not found;\s*run without arguments to install/i;
+
+function getWindowsPythonDirs(home: string): string[] {
+  const dirs: string[] = [];
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const pythonPrograms = path.join(localAppData, 'Programs', 'Python');
+  try {
+    if (fs.existsSync(pythonPrograms)) {
+      const entries = fs.readdirSync(pythonPrograms).sort().reverse();
+      for (const entry of entries) {
+        const dir = path.join(pythonPrograms, entry);
+        dirs.push(dir, path.join(dir, 'Scripts'));
+      }
+    }
+  } catch {
+    // ignore inaccessible dir
+  }
+  try {
+    const sysDrive = process.env.SystemDrive || 'C:';
+    const rootEntries = fs.readdirSync(`${sysDrive}${path.sep}`);
+    for (const entry of rootEntries) {
+      if (/^Python3\d+$/i.test(entry)) {
+        dirs.push(path.join(`${sysDrive}${path.sep}`, entry));
+      }
+    }
+  } catch {
+    // ignore inaccessible drive root
+  }
+  return dirs;
+}
+
 export function getExtraToolchainBinDirs(): string[] {
   const home = os.homedir();
   const dirs = [
@@ -28,10 +56,35 @@ export function getExtraToolchainBinDirs(): string[] {
     path.join(home, '.codeforge', 'toolchains', 'dotnet'),
     path.join(home, '.local', 'share', 'swiftly', 'bin'),
   ];
-  if (process.platform !== 'win32') {
-    dirs.push('/usr/local/go/bin', '/opt/homebrew/bin', '/usr/local/bin');
+  if (process.platform === 'win32') {
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const programData = process.env.ProgramData || 'C:\\ProgramData';
+    dirs.push(
+      'C:\\msys64\\ucrt64\\bin',
+      'C:\\msys64\\mingw64\\bin',
+      'C:\\mingw64\\bin',
+      path.join(programFiles, 'LLVM', 'bin'),
+      path.join(programFiles, 'Go', 'bin'),
+      path.join(programFiles, 'dotnet'),
+      path.join(programData, 'chocolatey', 'bin'),
+      path.join(home, 'scoop', 'shims'),
+      ...getWindowsPythonDirs(home),
+    );
+  } else {
+    dirs.push(
+      path.join(home, '.local', 'bin'),
+      '/opt/homebrew/bin',
+      '/opt/homebrew/sbin',
+      '/home/linuxbrew/.linuxbrew/bin',
+      '/usr/local/go/bin',
+      '/usr/local/bin',
+      '/Library/Developer/CommandLineTools/usr/bin',
+      '/usr/bin',
+      '/bin',
+      '/snap/bin',
+    );
   }
-  return dirs;
+  return Array.from(new Set(dirs));
 }
 
 export function getAugmentedPath(basePath = process.env.PATH ?? ''): string {
@@ -50,66 +103,134 @@ export function getDotnetRoot(): string | undefined {
   return process.env.DOTNET_ROOT;
 }
 
-async function findExecutableInPath(binaryName: string): Promise<string | null> {
+function isWindowsStoreStub(filePath: string, sizeBytes: number): boolean {
+  if (process.platform !== 'win32') return false;
+  return sizeBytes === 0 && filePath.toLowerCase().includes('\\windowsapps\\');
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile()) return false;
+    if (isWindowsStoreStub(candidate, stat.size)) return false;
+    if (process.platform !== 'win32') {
+      fs.accessSync(candidate, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function runLookupCommand(cmd: string, binaryName: string, envPath: string): Promise<string[]> {
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      [binaryName],
+      {
+        timeout: 3000,
+        shell: false,
+        env: { ...process.env, PATH: envPath },
+      },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve([]);
+          return;
+        }
+        const lines = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        resolve(lines);
+      },
+    );
+  });
+}
+
+async function findExecutableCandidates(binaryName: string): Promise<string[]> {
   const isWin = process.platform === 'win32';
   const lookupCmd = isWin ? 'where' : 'which';
   const augmentedPath = getAugmentedPath();
-
-  // Check CodeForge-managed & user toolchain directories directly first
+  const pathDirs = augmentedPath.split(path.delimiter).filter(Boolean);
   const exts = isWin ? ['.exe', '.cmd', '.bat', ''] : [''];
-  for (const dir of getExtraToolchainBinDirs()) {
+
+  const found: string[] = [];
+  const seen = new Set<string>();
+
+  for (const dir of pathDirs) {
     for (const ext of exts) {
       const candidate = path.join(dir, `${binaryName}${ext}`);
-      try {
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return candidate;
-        }
-      } catch {
-        // ignore inaccessible candidate
+      const key = isWin ? candidate.toLowerCase() : candidate;
+      if (seen.has(key)) continue;
+      if (isExecutableFile(candidate)) {
+        seen.add(key);
+        found.push(candidate);
       }
     }
   }
 
-  try {
-    const { stdout } = await execFileAsync(lookupCmd, [binaryName], {
-      timeout: 3000,
-      shell: false,
-      env: {
-        ...process.env,
-        PATH: augmentedPath,
-      },
-    });
-    const firstLine = stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find(Boolean);
-    return firstLine ?? null;
-  } catch {
-    return null;
+  if (found.length > 0) {
+    return found;
   }
+
+  const fromLookup = await runLookupCommand(lookupCmd, binaryName, augmentedPath);
+  for (const matchPath of fromLookup) {
+    const key = isWin ? matchPath.toLowerCase() : matchPath;
+    if (!seen.has(key) && isExecutableFile(matchPath)) {
+      seen.add(key);
+      found.push(matchPath);
+    }
+  }
+  return found;
 }
 
-async function probeVersion(executablePath: string, binaryKey: string): Promise<string | null> {
+interface ProbeOutcome {
+  runnable: boolean;
+  version: string | null;
+}
+
+function probeVersion(executablePath: string, binaryKey: string): Promise<ProbeOutcome> {
   const args = VERSION_FLAG_OVERRIDES[binaryKey] ?? ['--version'];
   const dotnetRoot = getDotnetRoot();
-  try {
-    const { stdout, stderr } = await execFileAsync(executablePath, args, {
-      timeout: 4000,
-      shell: false,
-      env: {
-        ...process.env,
-        PATH: getAugmentedPath(),
-        ...(dotnetRoot ? { DOTNET_ROOT: dotnetRoot } : {}),
+  return new Promise((resolve) => {
+    execFile(
+      executablePath,
+      args,
+      {
+        timeout: 4000,
+        shell: false,
+        env: {
+          ...process.env,
+          PATH: getAugmentedPath(),
+          ...(dotnetRoot ? { DOTNET_ROOT: dotnetRoot } : {}),
+        },
       },
-    });
-    const combined = `${stdout}\n${stderr}`
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find(Boolean);
-    return combined ? combined.slice(0, 120) : 'Detected';
-  } catch {
-    return null;
-  }
+      (err, stdout, stderr) => {
+        const combinedText = `${stdout ?? ''}\n${stderr ?? ''}`;
+        if (WINDOWS_STORE_PYTHON_MSG.test(combinedText)) {
+          resolve({ runnable: false, version: null });
+          return;
+        }
+        const errCode = (err as NodeJS.ErrnoException | null)?.code;
+        if (errCode === 'ENOENT' || errCode === 'EACCES') {
+          resolve({ runnable: false, version: null });
+          return;
+        }
+        const firstLine = combinedText
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean);
+        if (err && !firstLine) {
+          resolve({ runnable: true, version: null });
+          return;
+        }
+        resolve({
+          runnable: true,
+          version: firstLine ? firstLine.slice(0, 120) : 'Detected',
+        });
+      },
+    );
+  });
 }
 
 function validateCustomExecutable(customPath: string): { valid: boolean; reason?: string } {
@@ -120,6 +241,13 @@ function validateCustomExecutable(customPath: string): { valid: boolean; reason?
   const stat = fs.statSync(resolved);
   if (!stat.isFile()) {
     return { valid: false, reason: `Path is not a file: ${resolved}` };
+  }
+  if (process.platform !== 'win32') {
+    try {
+      fs.accessSync(resolved, fs.constants.X_OK);
+    } catch {
+      return { valid: false, reason: `File is not executable: ${resolved}` };
+    }
   }
   return { valid: true };
 }
@@ -158,13 +286,28 @@ export class RuntimeDetector {
         return failed;
       }
       const base = path.basename(customPath, path.extname(customPath));
-      const version = await probeVersion(customPath, base);
+      const probe = await probeVersion(customPath, base);
+      if (!probe.runnable) {
+        const failed: RuntimeStatus = {
+          languageId: lang.id,
+          status: 'detection_failed',
+          detectedBinary: base,
+          resolvedPath: path.resolve(customPath),
+          version: null,
+          customPath,
+          missingDependency: `Unable to execute ${path.resolve(customPath)}`,
+          checkedAt,
+          errorMessage: `Unable to execute ${path.resolve(customPath)}`,
+        };
+        this.cache.set(cacheKey, failed);
+        return failed;
+      }
       const ready: RuntimeStatus = {
         languageId: lang.id,
-        status: version ? 'ready' : 'installed',
+        status: probe.version ? 'ready' : 'installed',
         detectedBinary: base,
         resolvedPath: path.resolve(customPath),
-        version: version ?? 'Executable verified',
+        version: probe.version ?? 'Executable verified',
         customPath,
         missingDependency: null,
         checkedAt,
@@ -175,10 +318,17 @@ export class RuntimeDetector {
 
     // Java requires both javac and java
     if (lang.id === 'java') {
-      const javacPath = await findExecutableInPath('javac');
-      const javaPath = await findExecutableInPath('java');
+      const javacCandidates = await findExecutableCandidates('javac');
+      const javaCandidates = await findExecutableCandidates('java');
+      const javacPath = javacCandidates[0] ?? null;
+      const javaPath = javaCandidates[0] ?? null;
       if (!javacPath || !javaPath) {
-        const missing = !javacPath && !javaPath ? 'javac and java (JDK)' : !javacPath ? 'javac (JDK compiler)' : 'java (JVM runtime)';
+        const missing =
+          !javacPath && !javaPath
+            ? 'javac and java (JDK)'
+            : !javacPath
+              ? 'javac (JDK compiler)'
+              : 'java (JVM runtime)';
         const notInstalled: RuntimeStatus = {
           languageId: lang.id,
           status: 'not_installed',
@@ -192,13 +342,13 @@ export class RuntimeDetector {
         this.cache.set(cacheKey, notInstalled);
         return notInstalled;
       }
-      const version = await probeVersion(javacPath, 'javac');
+      const probe = await probeVersion(javacPath, 'javac');
       const ready: RuntimeStatus = {
         languageId: lang.id,
         status: 'ready',
         detectedBinary: 'javac',
         resolvedPath: javacPath,
-        version: version ?? 'JDK detected',
+        version: probe.version ?? 'JDK detected',
         customPath: null,
         missingDependency: null,
         checkedAt,
@@ -208,15 +358,18 @@ export class RuntimeDetector {
     }
 
     for (const candidate of lang.binaries) {
-      const foundPath = await findExecutableInPath(candidate);
-      if (foundPath) {
-        const version = await probeVersion(foundPath, candidate);
+      const foundPaths = await findExecutableCandidates(candidate);
+      for (const foundPath of foundPaths) {
+        const probe = await probeVersion(foundPath, candidate);
+        if (!probe.runnable) {
+          continue;
+        }
         const status: RuntimeStatus = {
           languageId: lang.id,
-          status: version ? 'ready' : 'installed',
+          status: probe.version ? 'ready' : 'installed',
           detectedBinary: candidate,
           resolvedPath: foundPath,
-          version: version ?? `${candidate} detected`,
+          version: probe.version ?? `${candidate} detected`,
           customPath: null,
           missingDependency: null,
           checkedAt,
@@ -256,3 +409,5 @@ export class RuntimeDetector {
     this.cache.clear();
   }
 }
+
+export { LANGUAGE_MAP };

@@ -184,12 +184,43 @@ pub fn extra_toolchain_bin_dirs() -> Vec<PathBuf> {
         dirs.push(home.join(".dotnet"));
         dirs.push(home.join(".codeforge").join("toolchains").join("dotnet"));
         dirs.push(home.join(".local").join("share").join("swiftly").join("bin"));
+        #[cfg(not(windows))]
+        dirs.push(home.join(".local").join("bin"));
+        #[cfg(windows)]
+        dirs.push(home.join("scoop").join("shims"));
+    }
+    #[cfg(windows)]
+    {
+        dirs.push(PathBuf::from("C:\\msys64\\ucrt64\\bin"));
+        dirs.push(PathBuf::from("C:\\msys64\\mingw64\\bin"));
+        dirs.push(PathBuf::from("C:\\mingw64\\bin"));
+        dirs.push(PathBuf::from("C:\\Program Files\\LLVM\\bin"));
+        dirs.push(PathBuf::from("C:\\Program Files\\Go\\bin"));
+        dirs.push(PathBuf::from("C:\\Program Files\\dotnet"));
+        dirs.push(PathBuf::from("C:\\ProgramData\\chocolatey\\bin"));
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            let py_base = PathBuf::from(local_app).join("Programs").join("Python");
+            if let Ok(entries) = std::fs::read_dir(&py_base) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        dirs.push(p);
+                    }
+                }
+            }
+        }
     }
     #[cfg(not(windows))]
     {
-        dirs.push(PathBuf::from("/usr/local/go/bin"));
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/sbin"));
+        dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/go/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/Library/Developer/CommandLineTools/usr/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/bin"));
+        dirs.push(PathBuf::from("/snap/bin"));
     }
     dirs
 }
@@ -223,6 +254,23 @@ pub fn dotnet_root() -> Option<PathBuf> {
     std::env::var_os("DOTNET_ROOT").map(PathBuf::from)
 }
 
+fn is_usable_binary(candidate: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(candidate) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let lower = candidate.to_string_lossy().to_lowercase();
+        if meta.len() == 0 && lower.contains("\\windowsapps\\") {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn find_executable(binary_name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let exts = [".exe", ".cmd", ".bat", ""];
@@ -232,14 +280,21 @@ pub fn find_executable(binary_name: &str) -> Option<PathBuf> {
     for dir in extra_toolchain_bin_dirs() {
         for ext in exts {
             let candidate = dir.join(format!("{}{}", binary_name, ext));
-            if candidate.is_file() {
+            if is_usable_binary(&candidate) {
                 return Some(candidate);
             }
         }
     }
 
     let path_env = augmented_path();
-    which::which_in(binary_name, Some(path_env), ".").ok()
+    if let Ok(all) = which::which_in_all(binary_name, Some(path_env), ".") {
+        for candidate in all {
+            if is_usable_binary(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn probe_version(executable: &Path, binary_name: &str) -> Option<String> {
