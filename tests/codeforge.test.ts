@@ -560,6 +560,13 @@ describe('Desktop Download Packages & Endpoints', () => {
       expect(latestCheck.status).toBe('up_to_date');
       expect(latestCheck.currentVersion).toBe('1.0.0');
       expect(latestCheck.message).toBe('You are using the latest version (v1.0.0).');
+
+      const unknownApiRes = await fetch(`${baseUrl}/api/unknown-endpoint`);
+      expect(unknownApiRes.status).toBe(404);
+      expect(unknownApiRes.headers.get('cache-control')).toContain('no-store');
+      expect(unknownApiRes.headers.get('content-type')).toContain('application/json');
+      const unknownApiJson = (await unknownApiRes.json()) as { error: string };
+      expect(unknownApiJson.error).toContain('Unknown API route');
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) =>

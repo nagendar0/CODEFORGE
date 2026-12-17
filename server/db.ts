@@ -7,7 +7,7 @@ import type {
   Snippet,
   SnippetBackupPayload,
   SnippetFolder,
-} from '../src/types/ide';
+} from '../src/types/ide.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DEFAULT_DB_PATH = path.join(DATA_DIR, 'codeforge.db');

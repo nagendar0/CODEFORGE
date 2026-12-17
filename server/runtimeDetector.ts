@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { LANGUAGE_MAP, LANGUAGES } from '../src/data/languages';
-import type { LanguageDefinition, RuntimeStatus } from '../src/types/ide';
+import { LANGUAGE_MAP, LANGUAGES } from '../src/data/languages.ts';
+import type { LanguageDefinition, RuntimeStatus } from '../src/types/ide.ts';
 
 const VERSION_FLAG_OVERRIDES: Record<string, string[]> = {
   java: ['-version'],

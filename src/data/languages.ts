@@ -1,4 +1,4 @@
-import type { LanguageDefinition } from '../types/ide';
+import type { LanguageDefinition } from '../types/ide.ts';
 
 export const LANGUAGE_CATEGORIES: { id: LanguageDefinition['category']; label: string }[] = [
   { id: 'systems', label: 'Systems' },

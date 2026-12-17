@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { LANGUAGE_MAP } from '../src/data/languages';
-import type { RuntimeInstallResult } from '../src/types/ide';
-import type { RuntimeDetector } from './runtimeDetector';
+import { LANGUAGE_MAP } from '../src/data/languages.ts';
+import type { RuntimeInstallResult } from '../src/types/ide.ts';
+import type { RuntimeDetector } from './runtimeDetector.ts';
 
 export const CODEFORGE_TOOLCHAIN_HOME = path.join(os.homedir(), '.codeforge');
 export const CODEFORGE_BIN_DIR = path.join(CODEFORGE_TOOLCHAIN_HOME, 'bin');

@@ -36,6 +36,11 @@ if (typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window)) {
         window.__cfSwNeedsRefresh = true;
         window.dispatchEvent(new CustomEvent('cf-sw-update-available'));
       }
+      if (navigator.onLine) {
+        void registration.update().catch(() => {
+          // ignore initial offline check failure
+        });
+      }
       window.setInterval(() => {
         if (!navigator.onLine) return;
         void registration.update().catch(() => {

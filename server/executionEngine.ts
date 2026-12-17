@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { LANGUAGE_MAP } from '../src/data/languages';
-import type { ExecutionRequest, ExecutionResult, RuntimeStatus } from '../src/types/ide';
-import { ensureCppBitsPchDir, getReadyCppBitsPchDir } from './cppPchCache';
-import { getAugmentedPath, getDotnetRoot, type RuntimeDetector } from './runtimeDetector';
+import { LANGUAGE_MAP } from '../src/data/languages.ts';
+import type { ExecutionRequest, ExecutionResult, RuntimeStatus } from '../src/types/ide.ts';
+import { ensureCppBitsPchDir, getReadyCppBitsPchDir } from './cppPchCache.ts';
+import { getAugmentedPath, getDotnetRoot, type RuntimeDetector } from './runtimeDetector.ts';
 
 const MAX_OUTPUT_BYTES = 256 * 1024; // 256 KB stdout/stderr cap per stream
 const MAX_CODE_BYTES = 512 * 1024; // 512 KB source code safety limit

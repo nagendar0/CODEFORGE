@@ -2,7 +2,7 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import type { AppUpdateCheckResult } from '../src/types/ide';
+import type { AppUpdateCheckResult } from '../src/types/ide.ts';
 
 const MAX_MANIFEST_BYTES = 128 * 1024;
 

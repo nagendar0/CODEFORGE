@@ -477,15 +477,24 @@ export function OutputPanel({
                     {backendError ??
                       'Code execution requires an active local server (npm start from the Portable Bundle, your active dev server, or the native desktop app).'}
                   </p>
-                  {onRetryBackend && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onRetryBackend && (
+                      <button
+                        type="button"
+                        onClick={onRetryBackend}
+                        className="px-3 py-1.5 text-xs font-medium rounded bg-sky-600 hover:bg-sky-500 text-white transition-colors"
+                      >
+                        Retry Server Connection
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={onRetryBackend}
-                      className="px-3 py-1.5 text-xs font-medium rounded bg-sky-600 hover:bg-sky-500 text-white transition-colors"
+                      onClick={onOpenRuntimes}
+                      className="px-2.5 py-1.5 text-xs font-medium rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]"
                     >
-                      Retry Server Connection
+                      Runtimes
                     </button>
-                  )}
+                  </div>
                 </div>
               )}
               {backendStatus !== 'offline' &&

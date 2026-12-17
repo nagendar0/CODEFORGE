@@ -54,6 +54,34 @@ const FALLBACK_SETTINGS: AppSettings = {
 
 const DRAFT_STORAGE_KEY = 'codeforge_local_draft_v1';
 const TABS_STORAGE_KEY = 'codeforge_workspace_tabs_v2';
+const SETTINGS_STORAGE_KEY = 'codeforge_app_settings_v1';
+
+function loadCachedSettings(): AppSettings {
+  if (typeof window === 'undefined') return FALLBACK_SETTINGS;
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return FALLBACK_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    return {
+      ...FALLBACK_SETTINGS,
+      ...parsed,
+      customPaths: {
+        ...FALLBACK_SETTINGS.customPaths,
+        ...(parsed.customPaths && typeof parsed.customPaths === 'object' ? parsed.customPaths : {}),
+      },
+    };
+  } catch {
+    return FALLBACK_SETTINGS;
+  }
+}
+
+function persistCachedSettings(next: AppSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function createTab(index: number, languageId: string, overrides?: Partial<EditorTab>): EditorTab {
   const lang = LANGUAGE_MAP[languageId] ?? LANGUAGE_MAP.cpp;
@@ -81,7 +109,7 @@ export default function App() {
     }
     return 'landing';
   });
-  const [settings, setSettings] = useState<AppSettings>(FALLBACK_SETTINGS);
+  const [settings, setSettings] = useState<AppSettings>(() => loadCachedSettings());
   const [tabs, setTabs] = useState<EditorTab[]>(() => [
     createTab(1, 'cpp', { id: 'tab-initial-1' }),
   ]);
@@ -208,10 +236,11 @@ export default function App() {
       sysInfoRes,
     ] = results;
 
-    let loadedSettings = FALLBACK_SETTINGS;
+    let loadedSettings = loadCachedSettings();
     if (settingsRes.status === 'fulfilled') {
       loadedSettings = settingsRes.value;
       setSettings(loadedSettings);
+      persistCachedSettings(loadedSettings);
     }
 
     if (runtimesRes.status === 'fulfilled') {
@@ -442,15 +471,23 @@ export default function App() {
     };
   }, []);
 
-  // Automatically re-check backend when returning online or refocusing if previously offline
+  // Automatically re-check backend on cold-start, return online, or focus when offline
   useEffect(() => {
     if (backendStatus !== 'offline') return;
     const retry = () => {
       void loadBackendData(true);
     };
+    const coldRetry1 = window.setTimeout(() => {
+      if (typeof navigator === 'undefined' || navigator.onLine) retry();
+    }, 2500);
+    const coldRetry2 = window.setTimeout(() => {
+      if (typeof navigator === 'undefined' || navigator.onLine) retry();
+    }, 7000);
     window.addEventListener('online', retry);
     window.addEventListener('focus', retry);
     return () => {
+      window.clearTimeout(coldRetry1);
+      window.clearTimeout(coldRetry2);
       window.removeEventListener('online', retry);
       window.removeEventListener('focus', retry);
     };
@@ -800,6 +837,8 @@ export default function App() {
         if (res.runtime) {
           setRuntimes((prev) => ({ ...prev, [targetLangId]: res.runtime }));
         }
+        setBackendStatus('online');
+        setBackendError(null);
         if (res.success) {
           const updatedRuntimes = await ideBridge.detectRuntimes(true);
           const map: Record<string, RuntimeStatus> = {};
@@ -808,6 +847,27 @@ export default function App() {
         }
         return res;
       } catch (err) {
+        const backendDown = isBackendUnavailableError(err);
+        if (backendDown) {
+          setBackendStatus('offline');
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Local compiler server is unreachable on this host.';
+          setBackendError(msg);
+        }
+        const langDef = LANGUAGE_MAP[targetLangId];
+        const manualGuide = langDef
+          ? [
+              `Windows: ${langDef.installGuide.windows}`,
+              `macOS: ${langDef.installGuide.macos}`,
+              `Linux: ${langDef.installGuide.linux}`,
+              '',
+              'To enable automatic 1-click installs & local compilation:',
+              '1. Run CodeForge locally via the Portable Bundle (npm start) or native Desktop App, or',
+              '2. Open your active dev/production CodeForge server.',
+            ].join('\n')
+          : '';
         const fallbackRuntime: RuntimeStatus = runtimes[targetLangId] ?? {
           languageId: targetLangId,
           status: 'not_installed',
@@ -815,14 +875,16 @@ export default function App() {
           resolvedPath: null,
           version: null,
           customPath: null,
-          missingDependency: 'Installation failed.',
+          missingDependency: backendDown
+            ? 'Local compiler backend unreachable on this host.'
+            : 'Installation failed.',
           checkedAt: new Date().toISOString(),
         };
         const failedResult: RuntimeInstallResult = {
           languageId: targetLangId,
           success: false,
-          method: 'error',
-          logs: '',
+          method: backendDown ? 'offline-guide' : 'error',
+          logs: manualGuide,
           errorMessage: err instanceof Error ? err.message : 'Runtime installation failed.',
           runtime: fallbackRuntime,
         };
@@ -1432,27 +1494,48 @@ export default function App() {
         onChangeTheme={async (nextTheme) => {
           const nextSettings = { ...settings, theme: nextTheme };
           setSettings(nextSettings);
+          persistCachedSettings(nextSettings);
           try {
             const saved = await ideBridge.saveSettings(nextSettings);
             setSettings(saved);
+            persistCachedSettings(saved);
           } catch {
-            // local state already updated
+            // local state & localStorage already updated
           }
         }}
         onSaveSettings={async (next) => {
-          const saved = await ideBridge.saveSettings(next);
-          setSettings(saved);
-          const updatedRuntimes = await ideBridge.detectRuntimes(true);
-          const map: Record<string, RuntimeStatus> = {};
-          for (const rt of updatedRuntimes) map[rt.languageId] = rt;
-          setRuntimes(map);
-          setBackendStatus('online');
-          setBackendError(null);
+          setSettings(next);
+          persistCachedSettings(next);
+          try {
+            const saved = await ideBridge.saveSettings(next);
+            setSettings(saved);
+            persistCachedSettings(saved);
+            const updatedRuntimes = await ideBridge.detectRuntimes(true);
+            const map: Record<string, RuntimeStatus> = {};
+            for (const rt of updatedRuntimes) map[rt.languageId] = rt;
+            setRuntimes(map);
+            setBackendStatus('online');
+            setBackendError(null);
+          } catch (err) {
+            if (isBackendUnavailableError(err)) {
+              setBackendStatus('offline');
+              setBackendError(err instanceof Error ? err.message : 'Unable to reach compiler server.');
+              return;
+            }
+            throw err;
+          }
         }}
         onResetSettings={async () => {
-          const reset = await ideBridge.resetSettings();
-          setSettings(reset);
-          return reset;
+          try {
+            const reset = await ideBridge.resetSettings();
+            setSettings(reset);
+            persistCachedSettings(reset);
+            return reset;
+          } catch {
+            setSettings(FALLBACK_SETTINGS);
+            persistCachedSettings(FALLBACK_SETTINGS);
+            return FALLBACK_SETTINGS;
+          }
         }}
         onRefreshRuntimes={async () => {
           try {

@@ -117,7 +117,9 @@ export function SettingsModal({
     setSaving(true);
     try {
       await onSaveSettings(draft);
-      setNotice('Settings saved locally.');
+      onClose();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Failed to save settings.');
     } finally {
       setSaving(false);
     }
@@ -570,10 +572,21 @@ export function SettingsModal({
               </div>
 
               {backendStatus === 'offline' && (
-                <div className="p-3 rounded-md border border-amber-500/40 bg-amber-500/10 text-xs space-y-2">
-                  <div className="flex items-center gap-2 font-semibold text-amber-400">
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
-                    <span>Local compiler server unreachable</span>
+                <div className="p-3 rounded-md border border-amber-500/40 bg-amber-500/10 text-xs space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-amber-400">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>Local compiler server unreachable</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleRefresh}
+                      disabled={refreshing}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
+                      <span>Retry Detection</span>
+                    </button>
                   </div>
                   <p className="text-[var(--cf-text-muted)] leading-relaxed">
                     {backendError ??
@@ -592,7 +605,7 @@ export function SettingsModal({
                   const pathOpen = expandedPathId === lang.id;
                   const logOpen = expandedLogId === lang.id;
                   const canShowInstall =
-                    !isReady && (Boolean(rt) || backendStatus === 'online');
+                    !isReady && (Boolean(rt) || backendStatus !== 'checking');
                   return (
                     <div key={lang.id} className="p-3 bg-[var(--cf-bg-app)]/50 space-y-2.5">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -620,7 +633,9 @@ export function SettingsModal({
                                 ? `${rt?.version ?? 'Detected'} (${rt?.resolvedPath ?? ''})`
                                 : rt?.missingDependency ??
                                   (backendStatus === 'offline'
-                                    ? 'Compiler server offline on this host'
+                                    ? lang.builtin
+                                      ? `Built-in via local backend (${lang.binaries.join(' / ')}) — server offline`
+                                      : `Install ${lang.binaries.join(' / ')} locally`
                                     : backendStatus === 'online'
                                       ? `Missing runtime: ${lang.binaries.join(' or ')}`
                                       : 'Checking...')}
@@ -656,6 +671,9 @@ export function SettingsModal({
                                   setNotice(`${lang.name} installed and ready (${res.method}).`);
                                 } else {
                                   setNotice(res.errorMessage ?? `Failed to install ${lang.name}.`);
+                                  if (res.logs) {
+                                    setExpandedLogId(lang.id);
+                                  }
                                 }
                               }}
                               className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50 disabled:pointer-events-none transition-colors"

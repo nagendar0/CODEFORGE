@@ -3,20 +3,20 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { CodeForgeDatabase } from './server/db';
-import { prewarmCppBitsPch } from './server/cppPchCache';
-import { DebugEngine } from './server/debugEngine';
+import { CodeForgeDatabase } from './server/db.ts';
+import { prewarmCppBitsPch } from './server/cppPchCache.ts';
+import { DebugEngine } from './server/debugEngine.ts';
 import {
   ensureSourceArchive,
   getDownloadManifest,
   syncStaticDownloadFiles,
-} from './server/downloadPackages';
-import { CODEFORGE_TEMP_ROOT, ExecutionEngine } from './server/executionEngine';
-import { RuntimeDetector } from './server/runtimeDetector';
-import { RuntimeInstaller } from './server/runtimeInstaller';
-import { checkForAppUpdates } from './server/updateChecker';
-import { LANGUAGE_MAP } from './src/data/languages';
-import type { AppSettings, ExecutionRequest, SnippetBackupPayload } from './src/types/ide';
+} from './server/downloadPackages.ts';
+import { CODEFORGE_TEMP_ROOT, ExecutionEngine } from './server/executionEngine.ts';
+import { RuntimeDetector } from './server/runtimeDetector.ts';
+import { RuntimeInstaller } from './server/runtimeInstaller.ts';
+import { checkForAppUpdates } from './server/updateChecker.ts';
+import { LANGUAGE_MAP } from './src/data/languages.ts';
+import type { AppSettings, ExecutionRequest, SnippetBackupPayload } from './src/types/ide.ts';
 
 const PORT = 3000;
 
@@ -404,15 +404,22 @@ export function createApp(dbPath?: string) {
     }
   });
 
+  app.all('/api/*', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({ error: `Unknown API route: ${req.method} ${req.path}` });
+  });
+
   return { app, db, detector, engine };
 }
 
 async function startServer() {
   const { app } = createApp();
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(process.cwd(), 'dist'));
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const isProd =
+    fs.existsSync(distDir) &&
+    (process.env.NODE_ENV === 'production' || process.env.npm_lifecycle_event === 'start');
 
   if (isProd) {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
