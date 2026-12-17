@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertCircle,
   Bug,
@@ -12,6 +12,8 @@ import {
   Eye,
   Loader2,
   OctagonX,
+  WrapText,
+  Zap,
 } from 'lucide-react';
 import type {
   DebugTraceResult,
@@ -60,6 +62,7 @@ export function OutputPanel({
 }: OutputPanelProps) {
   const [activeTab, setActiveTab] = useState<'output' | 'compiler'>('output');
   const [copied, setCopied] = useState(false);
+  const [wrapOutput, setWrapOutput] = useState(true);
 
   const isDebugActive = Boolean(debugTrace);
   const currentDebugStep =
@@ -72,18 +75,52 @@ export function OutputPanel({
       ? 'output'
       : activeTab;
 
+  const activeText = useMemo(() => {
+    if (isDebugActive) {
+      return [
+        currentDebugStep?.stdout ?? debugTrace?.stdout,
+        currentDebugStep?.stderr ?? debugTrace?.stderr,
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
+    if (effectiveTab === 'compiler') {
+      return result?.compileOutput ?? '';
+    }
+    return [result?.stdout, result?.stderr].filter(Boolean).join('\n');
+  }, [isDebugActive, currentDebugStep, debugTrace, effectiveTab, result]);
+
+  const outputMetrics = useMemo(() => {
+    if (!activeText) return null;
+    const lineCount = activeText.endsWith('\n')
+      ? activeText.split('\n').length - 1
+      : activeText.split('\n').length;
+    const byteCount = new TextEncoder().encode(activeText).length;
+    const sizeLabel =
+      byteCount < 1024 ? `${byteCount} B` : `${(byteCount / 1024).toFixed(1)} KB`;
+    return `${lineCount} ${lineCount === 1 ? 'line' : 'lines'} · ${sizeLabel}`;
+  }, [activeText]);
+
+  const wrapClass = wrapOutput ? 'whitespace-pre-wrap break-words' : 'whitespace-pre';
+
   const handleCopy = async () => {
-    const text = isDebugActive
-      ? [currentDebugStep?.stdout ?? debugTrace?.stdout, currentDebugStep?.stderr ?? debugTrace?.stderr]
-          .filter(Boolean)
-          .join('\n')
-      : effectiveTab === 'compiler'
-        ? result?.compileOutput ?? ''
-        : [result?.stdout, result?.stderr].filter(Boolean).join('\n');
-    if (!text) return;
-    await navigator.clipboard.writeText(text);
+    if (!activeText) return;
+    await navigator.clipboard.writeText(activeText);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
+  };
+
+  const handleDownloadOutput = () => {
+    if (!activeText) return;
+    const blob = new Blob([activeText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `${language.id}-output.txt`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
   };
 
   const renderStatusBadge = () => {
@@ -167,8 +204,23 @@ export function OutputPanel({
           {renderStatusBadge()}
           {!isDebugActive && result && !isRunning && (
             <div className="flex items-center gap-2 text-xs text-[var(--cf-text-muted)] font-mono tabular-nums truncate">
-              <span>· {result.durationMs} ms</span>
+              {language.executionMode === 'compiled' && result.status !== 'compile_error' ? (
+                result.compileDurationMs === 0 ? (
+                  <span className="inline-flex items-center gap-1 text-emerald-400">
+                    <Zap className="w-3 h-3 shrink-0" />
+                    <span>Cached · {result.durationMs} ms</span>
+                  </span>
+                ) : (
+                  <span>
+                    · Compile {result.compileDurationMs} ms · Run{' '}
+                    {Math.max(0, result.durationMs - result.compileDurationMs)} ms
+                  </span>
+                )
+              ) : (
+                <span>· {result.durationMs} ms</span>
+              )}
               {result.exitCode !== null && <span>· exit {result.exitCode}</span>}
+              {outputMetrics && <span className="hidden md:inline">· {outputMetrics}</span>}
             </div>
           )}
           {isDebugActive && debugTrace && (
@@ -212,13 +264,39 @@ export function OutputPanel({
 
               <button
                 type="button"
+                onClick={() => setWrapOutput((prev) => !prev)}
+                title={wrapOutput ? 'Disable line wrapping' : 'Enable line wrapping'}
+                aria-pressed={wrapOutput}
+                className={`flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                  wrapOutput
+                    ? 'border-sky-500/40 bg-sky-500/10 text-sky-400'
+                    : 'border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]'
+                }`}
+              >
+                <WrapText className="w-3 h-3" />
+                <span className="hidden sm:inline">Wrap</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={handleCopy}
-                disabled={!result && !debugTrace}
+                disabled={!activeText}
                 title="Copy output"
                 className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
               >
                 <Copy className="w-3 h-3" />
                 <span>{copied ? 'Copied' : 'Copy'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDownloadOutput}
+                disabled={!activeText}
+                title="Save output as .txt"
+                aria-label="Download output as text file"
+                className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3 h-3" />
               </button>
 
               <button
@@ -482,7 +560,7 @@ export function OutputPanel({
               )}
 
               {result.stdout && (
-                <pre className="whitespace-pre-wrap break-words text-[var(--cf-text-primary)] leading-relaxed">
+                <pre className={`${wrapClass} text-[var(--cf-text-primary)] leading-relaxed`}>
                   {result.stdout}
                 </pre>
               )}
@@ -492,7 +570,7 @@ export function OutputPanel({
                   <div className="text-[11px] font-semibold text-rose-400">
                     Standard Error (stderr)
                   </div>
-                  <pre className="whitespace-pre-wrap break-words text-rose-600 dark:text-rose-300 leading-relaxed">
+                  <pre className={`${wrapClass} text-rose-600 dark:text-rose-300 leading-relaxed`}>
                     {result.stderr}
                   </pre>
                 </div>

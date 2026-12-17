@@ -21,6 +21,7 @@ import { SnippetDrawer } from './components/SnippetManager/SnippetDrawer';
 import { TimerBar } from './components/Timer/TimerBar';
 import { BottomToolbar } from './components/Toolbar/BottomToolbar';
 import { LANGUAGE_MAP, LANGUAGES } from './data/languages';
+import { isRunningAsInstalledApp, usePWAInstall } from './hooks/usePWAInstall';
 import { ideBridge } from './services/bridge';
 import type {
   AppSettings,
@@ -69,15 +70,12 @@ function createTab(index: number, languageId: string, overrides?: Partial<Editor
 
 export default function App() {
   const isDesktopApp = ideBridge.isDesktop();
+  const { isInstalled: isPwaInstalled } = usePWAInstall();
+  const isInstalledApp = isDesktopApp || isPwaInstalled || isRunningAsInstalledApp();
   const [viewMode, setViewMode] = useState<'landing' | 'ide'>(() => {
-    if (isDesktopApp) return 'ide';
-    if (typeof window !== 'undefined') {
-      if (
-        window.matchMedia('(display-mode: standalone)').matches ||
-        window.location.pathname.startsWith('/ide')
-      ) {
-        return 'ide';
-      }
+    if (isDesktopApp || isRunningAsInstalledApp()) return 'ide';
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/ide')) {
+      return 'ide';
     }
     return 'landing';
   });
@@ -168,13 +166,24 @@ export default function App() {
   }, [settings.theme]);
 
   useEffect(() => {
-    if (isDesktopApp) return;
+    if (!isInstalledApp) return;
+    setViewMode('ide');
+    if (
+      typeof window !== 'undefined' &&
+      (!window.location.pathname.startsWith('/ide') || window.location.search.includes('install=1'))
+    ) {
+      window.history.replaceState(null, '', '/ide');
+    }
+  }, [isInstalledApp]);
+
+  useEffect(() => {
+    if (isInstalledApp) return;
     const onPopState = () => {
       setViewMode(window.location.pathname.startsWith('/ide') ? 'ide' : 'landing');
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [isDesktopApp]);
+  }, [isInstalledApp]);
 
   const openIdeView = useCallback(() => {
     setViewMode('ide');
@@ -184,12 +193,12 @@ export default function App() {
   }, []);
 
   const openLandingView = useCallback(() => {
-    if (isDesktopApp) return;
+    if (isInstalledApp) return;
     setViewMode('landing');
     if (typeof window !== 'undefined' && window.location.pathname !== '/') {
       window.history.pushState(null, '', '/');
     }
-  }, [isDesktopApp]);
+  }, [isInstalledApp]);
 
   // Initial offline bootstrap from local SQLite / runtime detector
   useEffect(() => {
@@ -727,7 +736,7 @@ export default function App() {
     />
   );
 
-  if (viewMode === 'landing') {
+  if (!isInstalledApp && viewMode === 'landing') {
     return <LandingPage onLaunchIde={openIdeView} />;
   }
 
@@ -736,7 +745,7 @@ export default function App() {
       {/* Slim Top Workspace Header: Brand + Timer Bar + Font + Snippets + Runtimes + Settings */}
       <header className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-[var(--cf-border)] bg-[var(--cf-bg-panel)] shrink-0">
         <div className="flex items-center gap-3 min-w-0">
-          {!isDesktopApp ? (
+          {!isInstalledApp ? (
             <button
               type="button"
               onClick={openLandingView}
@@ -795,9 +804,11 @@ export default function App() {
             <span>Settings</span>
           </button>
 
-          {!isDesktopApp && <PWAInstallButton variant="header" label="Install App" />}
+          {!isInstalledApp && (
+            <PWAInstallButton variant="header" label="Install App" autoOpenOnInstallParam />
+          )}
 
-          {!isDesktopApp && (
+          {!isInstalledApp && (
             <button
               type="button"
               onClick={openLandingView}

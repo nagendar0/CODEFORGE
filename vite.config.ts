@@ -28,7 +28,7 @@ export default defineConfig(() => {
           theme_color: '#0b101b',
           background_color: '#0b101b',
           display: 'standalone',
-          start_url: '/ide',
+          start_url: '/ide?source=pwa',
           scope: '/',
           icons: [
             {

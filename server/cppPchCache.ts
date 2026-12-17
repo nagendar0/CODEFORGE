@@ -29,6 +29,20 @@ function resolveInsidePchRoot(subpath: string): string {
   return target;
 }
 
+function hasAnyPchReady(pchDir: string): boolean {
+  return (
+    fs.existsSync(path.join(pchDir, 'iostream.gch')) ||
+    fs.existsSync(path.join(pchDir, 'bits', 'stdc++.h.gch'))
+  );
+}
+
+function hasAllExpectedPchReady(pchDir: string): boolean {
+  return (
+    fs.existsSync(path.join(pchDir, 'iostream.gch')) &&
+    fs.existsSync(path.join(pchDir, 'bits', 'stdc++.h.gch'))
+  );
+}
+
 function loadIndexOnce(): void {
   if (indexLoaded) return;
   indexLoaded = true;
@@ -38,10 +52,7 @@ function loadIndexOnce(): void {
     for (const [k, dir] of Object.entries(parsed)) {
       if (typeof dir === 'string') {
         const resolvedDir = path.resolve(dir);
-        if (
-          resolvedDir.startsWith(PCH_CACHE_ROOT + path.sep) &&
-          fs.existsSync(path.join(resolvedDir, 'bits', 'stdc++.h.gch'))
-        ) {
+        if (resolvedDir.startsWith(PCH_CACHE_ROOT + path.sep) && hasAnyPchReady(resolvedDir)) {
           readyPchDirs.set(k, resolvedDir);
         }
       }
@@ -79,7 +90,7 @@ async function detectGccVersionLine(compilerPath: string): Promise<string | null
       env: { ...process.env, PATH: getAugmentedPath() },
     });
     const text = `${stdout}\n${stderr}`;
-    // Only GCC / g++ supports bits/stdc++.h.gch via -I <pchDir>
+    // Only GCC / g++ supports .gch precompiled headers via -I <pchDir>
     if (!/g\+\+|gcc|Free Software Foundation/i.test(text) || /clang/i.test(text)) {
       return null;
     }
@@ -90,7 +101,11 @@ async function detectGccVersionLine(compilerPath: string): Promise<string | null
   }
 }
 
-async function locateBitsStdcxxHeader(compilerPath: string): Promise<string | null> {
+async function locateCppSystemHeader(
+  compilerPath: string,
+  includeDirective: string,
+  pattern: RegExp,
+): Promise<string | null> {
   return new Promise((resolve) => {
     let stderr = '';
     const child = spawn(compilerPath, ['-H', '-E', '-x', 'c++', '-'], {
@@ -121,7 +136,7 @@ async function locateBitsStdcxxHeader(compilerPath: string): Promise<string | nu
 
     child.on('close', () => {
       clearTimeout(timer);
-      const match = stderr.match(/^\.\s+([^\r\n]*bits[\\/]+stdc\+\+\.h)\s*$/m);
+      const match = stderr.match(pattern);
       const headerPath = match?.[1]?.trim();
       if (headerPath && fs.existsSync(headerPath)) {
         resolve(headerPath);
@@ -133,20 +148,73 @@ async function locateBitsStdcxxHeader(compilerPath: string): Promise<string | nu
     child.stdin?.on('error', () => {
       // ignore early close
     });
-    child.stdin?.write('#include <bits/stdc++.h>\n');
+    child.stdin?.write(includeDirective);
     child.stdin?.end();
   });
+}
+
+async function compileHeaderToGch(
+  compilerPath: string,
+  optLevel: CppPchOptLevel,
+  headerPath: string,
+  gchPath: string,
+): Promise<boolean> {
+  if (fs.existsSync(gchPath)) return true;
+
+  fs.mkdirSync(path.dirname(gchPath), { recursive: true });
+  const tmpGchPath = `${gchPath}.tmp-${process.pid}-${Date.now()}`;
+
+  const built = await new Promise<boolean>((resolve) => {
+    const child = spawn(
+      compilerPath,
+      ['-std=c++20', optLevel, '-Wall', '-x', 'c++-header', headerPath, '-o', tmpGchPath],
+      {
+        shell: false,
+        env: { ...process.env, PATH: getAugmentedPath() },
+        stdio: 'ignore',
+      },
+    );
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      resolve(false);
+    }, 25000);
+
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 && fs.existsSync(tmpGchPath));
+    });
+  });
+
+  if (built) {
+    fs.renameSync(tmpGchPath, gchPath);
+    return true;
+  }
+
+  try {
+    if (fs.existsSync(tmpGchPath)) fs.unlinkSync(tmpGchPath);
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 function getExpectedPchDir(
   compilerPath: string,
   versionLine: string,
   optLevel: CppPchOptLevel,
-  headerPath: string,
+  headerIdentity: string,
 ): string {
   const hash = crypto
     .createHash('sha256')
-    .update(`${path.resolve(compilerPath)}\0${versionLine}\0${optLevel}\0${headerPath}`)
+    .update(`${path.resolve(compilerPath)}\0${versionLine}\0${optLevel}\0${headerIdentity}`)
     .digest('hex')
     .slice(0, 24);
   return resolveInsidePchRoot(hash);
@@ -154,7 +222,6 @@ function getExpectedPchDir(
 
 /**
  * Synchronous, zero-latency check returning an already-built PCH include dir if ready.
- * Uses persisted index on first check so previously warmed PCHs work instantly across restarts.
  */
 export function getReadyCppBitsPchDir(
   compilerPath: string,
@@ -164,8 +231,7 @@ export function getReadyCppBitsPchDir(
   const key = makeKey(compilerPath, optLevel);
   const cached = readyPchDirs.get(key);
   if (cached) {
-    const gchPath = path.join(cached, 'bits', 'stdc++.h.gch');
-    if (fs.existsSync(gchPath)) {
+    if (hasAnyPchReady(cached)) {
       return cached;
     }
     readyPchDirs.delete(key);
@@ -174,15 +240,17 @@ export function getReadyCppBitsPchDir(
 }
 
 /**
- * Ensures `bits/stdc++.h.gch` is built for the given GCC C++ compiler & optimization level.
- * Serializes builds globally so multiple compilers never compete for CPU cores.
+ * Ensures precompiled headers (`iostream.gch` and `bits/stdc++.h.gch`) are built for
+ * the given GCC C++ compiler & optimization level so fresh compiles run ~2x faster.
  */
 export function ensureCppBitsPchDir(
   compilerPath: string,
   optLevel: CppPchOptLevel,
 ): Promise<string | null> {
   const existing = getReadyCppBitsPchDir(compilerPath, optLevel);
-  if (existing) return Promise.resolve(existing);
+  if (existing && hasAllExpectedPchReady(existing)) {
+    return Promise.resolve(existing);
+  }
 
   const key = makeKey(compilerPath, optLevel);
   const inflight = inflightPchBuilds.get(key);
@@ -195,62 +263,45 @@ export function ensureCppBitsPchDir(
         const versionLine = await detectGccVersionLine(compilerPath);
         if (!versionLine) return null;
 
-        const headerPath = await locateBitsStdcxxHeader(compilerPath);
-        if (!headerPath) return null;
-
-        const pchDir = getExpectedPchDir(compilerPath, versionLine, optLevel, headerPath);
-        const bitsDir = path.join(pchDir, 'bits');
-        const gchPath = path.join(bitsDir, 'stdc++.h.gch');
-
-        if (fs.existsSync(gchPath)) {
-          readyPchDirs.set(key, pchDir);
-          saveIndexEntry(key, pchDir);
-          return pchDir;
-        }
-
-        fs.mkdirSync(bitsDir, { recursive: true });
-        const tmpGchPath = path.join(bitsDir, `stdc++.h.gch.tmp-${process.pid}-${Date.now()}`);
-
-        const built = await new Promise<boolean>((resolve) => {
-          const child = spawn(
+        const [iostreamHeader, bitsHeader] = await Promise.all([
+          locateCppSystemHeader(
             compilerPath,
-            ['-std=c++20', optLevel, '-Wall', '-x', 'c++-header', headerPath, '-o', tmpGchPath],
-            {
-              shell: false,
-              env: { ...process.env, PATH: getAugmentedPath() },
-              stdio: 'ignore',
-            },
+            '#include <iostream>\n',
+            /^\.\s+([^\r\n]*[\\/]iostream)\s*$/m,
+          ),
+          locateCppSystemHeader(
+            compilerPath,
+            '#include <bits/stdc++.h>\n',
+            /^\.\s+([^\r\n]*bits[\\/]+stdc\+\+\.h)\s*$/m,
+          ),
+        ]);
+
+        const primaryHeader = bitsHeader ?? iostreamHeader;
+        if (!primaryHeader) return null;
+
+        const pchDir = getExpectedPchDir(compilerPath, versionLine, optLevel, primaryHeader);
+
+        if (iostreamHeader) {
+          await compileHeaderToGch(
+            compilerPath,
+            optLevel,
+            iostreamHeader,
+            path.join(pchDir, 'iostream.gch'),
           );
-          const timer = setTimeout(() => {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // ignore
-            }
-            resolve(false);
-          }, 25000);
+        }
+        if (bitsHeader) {
+          await compileHeaderToGch(
+            compilerPath,
+            optLevel,
+            bitsHeader,
+            path.join(pchDir, 'bits', 'stdc++.h.gch'),
+          );
+        }
 
-          child.on('error', () => {
-            clearTimeout(timer);
-            resolve(false);
-          });
-          child.on('close', (code) => {
-            clearTimeout(timer);
-            resolve(code === 0 && fs.existsSync(tmpGchPath));
-          });
-        });
-
-        if (built) {
-          fs.renameSync(tmpGchPath, gchPath);
+        if (hasAnyPchReady(pchDir)) {
           readyPchDirs.set(key, pchDir);
           saveIndexEntry(key, pchDir);
           return pchDir;
-        }
-
-        try {
-          if (fs.existsSync(tmpGchPath)) fs.unlinkSync(tmpGchPath);
-        } catch {
-          // ignore
         }
         return null;
       } catch {
@@ -268,13 +319,13 @@ export function ensureCppBitsPchDir(
 const prewarmedCompilers = new Set<string>();
 
 /**
- * Asynchronously warms GCC precompiled headers (-O2 first for Run Code, then -O0 for Debug)
- * sequentially without ever blocking server startup or active compilations.
+ * Asynchronously warms GCC precompiled headers (-O0 first for fast interactive Run & Debug)
+ * sequentially without blocking server startup or active compilations.
  */
 export function prewarmCppBitsPch(compilerPath: string): void {
   if (!compilerPath) return;
   const resolved = path.resolve(compilerPath);
   if (prewarmedCompilers.has(resolved)) return;
   prewarmedCompilers.add(resolved);
-  void ensureCppBitsPchDir(resolved, '-O2').then(() => ensureCppBitsPchDir(resolved, '-O0'));
+  void ensureCppBitsPchDir(resolved, '-O0').then(() => ensureCppBitsPchDir(resolved, '-O2'));
 }

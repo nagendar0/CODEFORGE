@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Download, ExternalLink, Laptop, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
@@ -6,15 +6,47 @@ interface PWAInstallButtonProps {
   label?: string;
   variant?: 'primary' | 'header' | 'card';
   className?: string;
+  autoOpenOnInstallParam?: boolean;
+  targetOs?: 'win' | 'macos' | 'linux' | 'source';
+}
+
+function detectHostOs(): 'win' | 'macos' | 'linux' {
+  if (typeof navigator === 'undefined') return 'linux';
+  const ua = `${navigator.userAgent} ${navigator.platform}`.toLowerCase();
+  if (ua.includes('win')) return 'win';
+  if (ua.includes('mac') || ua.includes('darwin')) return 'macos';
+  return 'linux';
 }
 
 export function PWAInstallButton({
   label = 'Install App',
   variant = 'primary',
   className = '',
+  autoOpenOnInstallParam = false,
+  targetOs,
 }: PWAInstallButtonProps) {
   const { isInstallable, isInstalled, isIOS, isInIframe, install } = usePWAInstall();
   const [guideOpen, setGuideOpen] = useState(false);
+  const resolvedOs = useMemo(
+    () => (targetOs && targetOs !== 'source' ? targetOs : detectHostOs()),
+    [targetOs],
+  );
+
+  useEffect(() => {
+    if (!autoOpenOnInstallParam || isInstalled || isInIframe || typeof window === 'undefined') {
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('install') === '1') {
+      setGuideOpen(true);
+    }
+  }, [autoOpenOnInstallParam, isInstalled, isInIframe]);
+
+  useEffect(() => {
+    if (isInstalled && guideOpen) {
+      setGuideOpen(false);
+    }
+  }, [isInstalled, guideOpen]);
 
   if (isInstalled) {
     return null;
@@ -27,6 +59,19 @@ export function PWAInstallButton({
         return;
       }
     }
+
+    // Ensure non-iframe manual installs (Safari Add to Dock, Edge/Chrome Apps menu,
+    // Linux Create Shortcut) always bookmark /ide instead of the landing page.
+    if (
+      !isInIframe &&
+      typeof window !== 'undefined' &&
+      !window.location.pathname.startsWith('/ide')
+    ) {
+      window.history.pushState(null, '', '/ide?install=1');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      return;
+    }
+
     setGuideOpen(true);
   };
 
@@ -38,7 +83,14 @@ export function PWAInstallButton({
         : 'inline-flex items-center gap-2 px-5 py-3 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0';
 
   const standaloneUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/?install=1` : '/?install=1';
+    typeof window !== 'undefined' ? `${window.location.origin}/ide?install=1` : '/ide?install=1';
+
+  const osTitle =
+    resolvedOs === 'win'
+      ? 'Windows Desktop App Install'
+      : resolvedOs === 'macos'
+        ? 'macOS Desktop App Install'
+        : 'Linux Desktop App Install';
 
   return (
     <>
@@ -62,7 +114,7 @@ export function PWAInstallButton({
                     Install CodeForge IDE
                   </h3>
                   <p className="text-xs text-[var(--cf-text-muted)]">
-                    Creates a desktop &amp; launcher icon — no script required.
+                    Opens directly into CodeForge IDE with a desktop &amp; launcher icon.
                   </p>
                 </div>
               </div>
@@ -76,7 +128,23 @@ export function PWAInstallButton({
               </button>
             </div>
 
-            {isIOS ? (
+            {isInstallable ? (
+              <div className="space-y-3 text-xs text-[var(--cf-text-muted)] leading-relaxed">
+                <p>
+                  Click below to install CodeForge directly onto your{' '}
+                  {resolvedOs === 'win' ? 'Windows' : resolvedOs === 'macos' ? 'macOS' : 'Linux'}{' '}
+                  device. Once installed, launching the app opens straight into the IDE.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void install()}
+                  className="inline-flex w-full items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Install CodeForge App Now</span>
+                </button>
+              </div>
+            ) : isIOS ? (
               <div className="space-y-2 text-xs text-[var(--cf-text-muted)] leading-relaxed">
                 <p className="text-[var(--cf-text-primary)] font-medium">
                   Install on iPhone / iPad:
@@ -105,15 +173,41 @@ export function PWAInstallButton({
               <div className="space-y-2.5 text-xs text-[var(--cf-text-muted)] leading-relaxed">
                 <div className="flex items-center gap-2 text-[var(--cf-text-primary)] font-medium">
                   <Laptop className="w-4 h-4 text-sky-400 shrink-0" />
-                  <span>Direct Desktop App Install (Windows, macOS &amp; Linux)</span>
+                  <span>{osTitle}</span>
                 </div>
-                <p>
-                  1. Click the Install CodeForge icon on the right side of your browser&apos;s
-                  address bar (Chrome / Edge), or open Browser Menu → Apps → Install CodeForge.
-                </p>
-                <p>
-                  2. On macOS Safari, click File → Add to Dock to create the CodeForge app icon.
-                </p>
+                {resolvedOs === 'macos' ? (
+                  <>
+                    <p>
+                      1. On macOS Safari: click <strong>File → Add to Dock</strong> in the top menu
+                      bar to create the CodeForge app icon.
+                    </p>
+                    <p>
+                      2. On Chrome / Edge: click the Install icon in the address bar (or{' '}
+                      <strong>Menu → Save and share → Install CodeForge</strong>).
+                    </p>
+                  </>
+                ) : resolvedOs === 'linux' ? (
+                  <>
+                    <p>
+                      1. On Chrome, Chromium, Brave, or Edge: click the Install icon on the right
+                      side of the address bar to add CodeForge to your desktop &amp; app launcher.
+                    </p>
+                    <p>
+                      2. Or open Browser Menu → <strong>Apps / Save and share → Install CodeForge</strong>.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p>
+                      1. Click the Install CodeForge icon on the right side of the Chrome or Edge
+                      address bar.
+                    </p>
+                    <p>
+                      2. Or open Browser Menu → <strong>Apps → Install this site as an app</strong>{' '}
+                      to add a Start Menu and Desktop icon.
+                    </p>
+                  </>
+                )}
               </div>
             )}
 

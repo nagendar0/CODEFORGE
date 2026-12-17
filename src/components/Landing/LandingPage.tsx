@@ -367,6 +367,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                   <PWAInstallButton
                     variant="primary"
                     label={`Install App for ${primaryOsShortName}`}
+                    targetOs={detectedPackage.id}
                   />
 
                   <button
@@ -712,6 +713,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                       <PWAInstallButton
                         variant="card"
                         label={`Install CodeForge for ${selectedOsShortName}`}
+                        targetOs={activePackage.id}
                       />
 
                       <button

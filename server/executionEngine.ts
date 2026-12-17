@@ -69,11 +69,19 @@ export class ExecutionEngine {
   private activeJobs = new Map<string, ActiveJob>();
   private binCache = new Map<string, BinCacheEntry>();
   private detector: RuntimeDetector;
+  private cachedBaseEnv: NodeJS.ProcessEnv | null = null;
 
   constructor(detector: RuntimeDetector) {
     this.detector = detector;
     fs.mkdirSync(CODEFORGE_TEMP_ROOT, { recursive: true });
     fs.mkdirSync(CODEFORGE_BIN_CACHE_ROOT, { recursive: true });
+  }
+
+  private getBaseEnv(): NodeJS.ProcessEnv {
+    if (!this.cachedBaseEnv) {
+      this.cachedBaseEnv = buildSanitizedEnv();
+    }
+    return this.cachedBaseEnv;
   }
 
   private computeBinCacheKey(
@@ -228,7 +236,7 @@ export class ExecutionEngine {
         child = spawn(command, args, {
           cwd,
           env: {
-            ...buildSanitizedEnv(),
+            ...this.getBaseEnv(),
             TMPDIR: cwd,
             TEMP: cwd,
             TMP: cwd,
@@ -242,8 +250,10 @@ export class ExecutionEngine {
         return;
       }
 
-      let stdoutBuf = Buffer.alloc(0);
-      let stderrBuf = Buffer.alloc(0);
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let stdoutLen = 0;
+      let stderrLen = 0;
       let truncated = false;
       let timedOut = false;
       let settled = false;
@@ -278,9 +288,11 @@ export class ExecutionEngine {
       }, timeoutMs);
 
       child.stdout?.on('data', (chunk: Buffer) => {
-        if (stdoutBuf.length < MAX_OUTPUT_BYTES) {
-          const remaining = MAX_OUTPUT_BYTES - stdoutBuf.length;
-          stdoutBuf = Buffer.concat([stdoutBuf, chunk.subarray(0, remaining)]);
+        if (stdoutLen < MAX_OUTPUT_BYTES) {
+          const remaining = MAX_OUTPUT_BYTES - stdoutLen;
+          const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+          stdoutChunks.push(slice);
+          stdoutLen += slice.length;
           if (chunk.length > remaining) truncated = true;
         } else {
           truncated = true;
@@ -288,9 +300,11 @@ export class ExecutionEngine {
       });
 
       child.stderr?.on('data', (chunk: Buffer) => {
-        if (stderrBuf.length < MAX_OUTPUT_BYTES) {
-          const remaining = MAX_OUTPUT_BYTES - stderrBuf.length;
-          stderrBuf = Buffer.concat([stderrBuf, chunk.subarray(0, remaining)]);
+        if (stderrLen < MAX_OUTPUT_BYTES) {
+          const remaining = MAX_OUTPUT_BYTES - stderrLen;
+          const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+          stderrChunks.push(slice);
+          stderrLen += slice.length;
           if (chunk.length > remaining) truncated = true;
         } else {
           truncated = true;
@@ -312,8 +326,8 @@ export class ExecutionEngine {
         const wasTerminated = jobRecord.terminated;
         this.activeJobs.delete(jobId);
         resolve({
-          stdout: stdoutBuf.toString('utf8'),
-          stderr: stderrBuf.toString('utf8'),
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
           exitCode: code,
           timedOut,
           terminated: wasTerminated,
@@ -417,9 +431,9 @@ export class ExecutionEngine {
       if (SINGLE_BIN_COMPILED_LANGS.has(lang.id)) {
         const flagsKey =
           lang.id === 'c'
-            ? '-std=c17 -O2 -Wall -pipe'
+            ? '-std=c17 -O0 -Wall -pipe'
             : lang.id === 'cpp'
-              ? '-std=c++20 -O2 -Wall -pipe'
+              ? '-std=c++20 -O0 -Wall -pipe'
               : lang.id;
         pendingCacheKey = this.computeBinCacheKey(
           lang.id,
@@ -438,7 +452,7 @@ export class ExecutionEngine {
         compileOutcome = await this.runSubprocess(
           req.jobId,
           runtime.resolvedPath,
-          ['-std=c17', '-O2', '-Wall', '-pipe', srcPath, '-o', outBin],
+          ['-std=c17', '-O0', '-Wall', '-pipe', srcPath, '-o', outBin],
           workDir,
           '',
           timeoutMs,
@@ -446,10 +460,10 @@ export class ExecutionEngine {
         runCmd = outBin;
         runArgs = [];
       } else if (lang.id === 'cpp') {
-        const pchDir = getReadyCppBitsPchDir(runtime.resolvedPath, '-O2');
+        const pchDir = getReadyCppBitsPchDir(runtime.resolvedPath, '-O0');
         const cppArgs = [
           '-std=c++20',
-          '-O2',
+          '-O0',
           '-Wall',
           '-pipe',
           ...(pchDir ? ['-I', pchDir] : []),
@@ -468,7 +482,7 @@ export class ExecutionEngine {
         if (!pchDir && process.env.NODE_ENV !== 'test') {
           const cppPath = runtime.resolvedPath;
           setTimeout(() => {
-            void ensureCppBitsPchDir(cppPath, '-O2');
+            void ensureCppBitsPchDir(cppPath, '-O0');
           }, 50);
         }
         runCmd = outBin;
