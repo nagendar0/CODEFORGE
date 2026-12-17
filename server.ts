@@ -14,7 +14,7 @@ import {
 import { CODEFORGE_TEMP_ROOT, ExecutionEngine } from './server/executionEngine.ts';
 import { RuntimeDetector } from './server/runtimeDetector.ts';
 import { RuntimeInstaller } from './server/runtimeInstaller.ts';
-import { checkForAppUpdates } from './server/updateChecker.ts';
+import { checkForAppUpdates, getCurrentAppVersion } from './server/updateChecker.ts';
 import { LANGUAGE_MAP } from './src/data/languages.ts';
 import type { AppSettings, ExecutionRequest, SnippetBackupPayload } from './src/types/ide.ts';
 
@@ -314,7 +314,7 @@ export function createApp(dbPath?: string) {
       res.sendFile(versionFile);
       return;
     }
-    res.json({ version: '1.0.0' });
+    res.json({ version: getCurrentAppVersion() });
   });
 
   // App updates & version check
@@ -379,9 +379,10 @@ export function createApp(dbPath?: string) {
 
       if (rawTarget === 'checksums') {
         const archive = await ensureSourceArchive();
-        const lines = `${archive.sha256}  CodeForge-1.0.0-source.tar.gz\n`;
+        const appVersion = getCurrentAppVersion();
+        const lines = `${archive.sha256}  CodeForge-${appVersion}-source.tar.gz\n`;
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.setHeader('Content-Disposition', 'attachment; filename="CodeForge-1.0.0-SHA256SUMS.txt"');
+        res.setHeader('Content-Disposition', `attachment; filename="CodeForge-${appVersion}-SHA256SUMS.txt"`);
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.send(lines);
         return;
@@ -389,8 +390,12 @@ export function createApp(dbPath?: string) {
 
       if (rawTarget === 'source') {
         const archive = await ensureSourceArchive();
+        const appVersion = getCurrentAppVersion();
         res.setHeader('Content-Type', 'application/gzip');
-        res.setHeader('Content-Disposition', 'attachment; filename="CodeForge-1.0.0-source.tar.gz"');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="CodeForge-${appVersion}-source.tar.gz"`,
+        );
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.sendFile(archive.filePath);
         return;

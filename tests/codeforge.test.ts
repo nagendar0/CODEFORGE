@@ -443,15 +443,21 @@ describe('App Update Checker', () => {
     await expect(validateSafeHttpsUrl('https://169.254.169.254/latest/meta-data')).rejects.toThrow();
     await expect(validateSafeHttpsUrl('https://10.0.0.5/version.json')).rejects.toThrow();
 
-    // When installed matches manifest (1.0.0), reports using latest version
-    const latestRes = await checkForAppUpdates({ currentVersionOverride: '1.0.0' });
+    const pkgVersion = (
+      JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
+        version: string;
+      }
+    ).version;
+
+    // When installed matches manifest, reports using latest version
+    const latestRes = await checkForAppUpdates({ currentVersionOverride: pkgVersion });
     expect(latestRes.status).toBe('up_to_date');
     expect(latestRes.message).toContain('latest version');
 
-    // When installed is older (0.9.0) than manifest (1.0.0), reports new version available
-    const updateRes = await checkForAppUpdates({ currentVersionOverride: '0.9.0' });
+    // When installed is older (1.0.0) than manifest (1.1.0), reports new version available
+    const updateRes = await checkForAppUpdates({ currentVersionOverride: '1.0.0' });
     expect(updateRes.status).toBe('update_available');
-    expect(updateRes.latestVersion).toBe('1.0.0');
+    expect(updateRes.latestVersion).toBe(pkgVersion);
     expect(updateRes.message).toContain('New version available');
   });
 });
@@ -477,6 +483,11 @@ describe('Desktop Download Packages & Endpoints', () => {
   });
 
   it('serves manifest, source tarball, checksums, and 404 for invalid target via Express app', async () => {
+    const pkgVersion = (
+      JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
+        version: string;
+      }
+    ).version;
     const { createApp } = await import('../server');
     const { app, db } = createApp(':memory:');
 
@@ -496,12 +507,14 @@ describe('Desktop Download Packages & Endpoints', () => {
 
       const sourceRes = await fetch(`${baseUrl}/api/download/package/source`);
       expect(sourceRes.status).toBe(200);
-      expect(sourceRes.headers.get('content-disposition')).toContain('CodeForge-1.0.0-source.tar.gz');
+      expect(sourceRes.headers.get('content-disposition')).toContain(
+        `CodeForge-${pkgVersion}-source.tar.gz`,
+      );
 
       const checksumRes = await fetch(`${baseUrl}/api/download/package/checksums`);
       expect(checksumRes.status).toBe(200);
       const checksumText = await checksumRes.text();
-      expect(checksumText).toContain('CodeForge-1.0.0-source.tar.gz');
+      expect(checksumText).toContain(`CodeForge-${pkgVersion}-source.tar.gz`);
 
       const invalidRes = await fetch(`${baseUrl}/api/download/package/unknown-os`);
       expect(invalidRes.status).toBe(404);
@@ -524,10 +537,10 @@ describe('Desktop Download Packages & Endpoints', () => {
       expect(versionJsonRes.status).toBe(200);
       expect(versionJsonRes.headers.get('cache-control')).toContain('no-store');
       const versionJson = (await versionJsonRes.json()) as { version: string };
-      expect(versionJson.version).toBe('1.0.0');
+      expect(versionJson.version).toBe(pkgVersion);
 
       const outdatedCheckRes = await fetch(
-        `${baseUrl}/api/updates/check?clientVersion=0.9.0`,
+        `${baseUrl}/api/updates/check?clientVersion=1.0.0`,
       );
       expect(outdatedCheckRes.status).toBe(200);
       expect(outdatedCheckRes.headers.get('cache-control')).toContain('no-store');
@@ -540,12 +553,12 @@ describe('Desktop Download Packages & Endpoints', () => {
         };
       };
       expect(outdatedCheck.status).toBe('update_available');
-      expect(outdatedCheck.currentVersion).toBe('0.9.0');
-      expect(outdatedCheck.latestVersion).toBe('1.0.0');
+      expect(outdatedCheck.currentVersion).toBe('1.0.0');
+      expect(outdatedCheck.latestVersion).toBe(pkgVersion);
       expect(outdatedCheck.message).toContain('New version available');
 
       const latestCheckRes = await fetch(
-        `${baseUrl}/api/updates/check?clientVersion=1.0.0`,
+        `${baseUrl}/api/updates/check?clientVersion=${encodeURIComponent(pkgVersion)}`,
       );
       expect(latestCheckRes.status).toBe(200);
       expect(latestCheckRes.headers.get('cache-control')).toContain('no-store');
@@ -558,8 +571,8 @@ describe('Desktop Download Packages & Endpoints', () => {
         };
       };
       expect(latestCheck.status).toBe('up_to_date');
-      expect(latestCheck.currentVersion).toBe('1.0.0');
-      expect(latestCheck.message).toBe('You are using the latest version (v1.0.0).');
+      expect(latestCheck.currentVersion).toBe(pkgVersion);
+      expect(latestCheck.message).toBe(`You are using the latest version (v${pkgVersion}).`);
 
       const unknownApiRes = await fetch(`${baseUrl}/api/unknown-endpoint`);
       expect(unknownApiRes.status).toBe(404);
@@ -612,3 +625,60 @@ describe('Bridge Runtime Status Normalization', () => {
     expect(() => normalizeRuntimeList({})).toThrow();
   });
 });
+
+describe('Browser Built-in Fallback Runtime (C/C++/Python)', () => {
+  it('marks C, C++, and Python as ready when server is unavailable and runs/debugs C++ offline', async () => {
+    const {
+      getBrowserBuiltinRuntimes,
+      executeInBrowser,
+      debugInBrowser,
+      isBrowserBuiltinLanguage,
+    } = await import('../src/utils/browserRuntime');
+
+    expect(isBrowserBuiltinLanguage('cpp')).toBe(true);
+    expect(isBrowserBuiltinLanguage('python')).toBe(true);
+    expect(isBrowserBuiltinLanguage('c')).toBe(true);
+    expect(isBrowserBuiltinLanguage('rust')).toBe(false);
+
+    const runtimes = getBrowserBuiltinRuntimes();
+    expect(runtimes.length).toBe(LANGUAGES.length);
+    const byId = Object.fromEntries(runtimes.map((r) => [r.languageId, r]));
+    expect(byId.cpp.status).toBe('ready');
+    expect(byId.python.status).toBe('ready');
+    expect(byId.c.status).toBe('ready');
+    expect(byId.rust.status).toBe('not_installed');
+
+    const cppRun = await executeInBrowser({
+      jobId: 'browser-cpp-1',
+      languageId: 'cpp',
+      code: '#include<bits/stdc++.h>\nusing namespace std;\nint main(){int a,b; cin>>a>>b; cout<<"SUM="<<(a+b)<<endl; return 0;}',
+      stdin: '12 30',
+      timeoutMs: 5000,
+    });
+    expect(cppRun.status).toBe('succeeded');
+    expect(cppRun.exitCode).toBe(0);
+    expect(cppRun.stdout).toContain('SUM=42');
+
+    const cRun = await executeInBrowser({
+      jobId: 'browser-c-1',
+      languageId: 'c',
+      code: '#include <stdio.h>\nint main(){ printf("HI_C\\n"); return 0; }',
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(cRun.status).toBe('succeeded');
+    expect(cRun.stdout).toContain('HI_C');
+
+    const cppDebug = await debugInBrowser({
+      jobId: 'browser-cpp-dbg',
+      languageId: 'cpp',
+      code: '#include <iostream>\nusing namespace std;\nint main(){\n  int x = 5;\n  int y = x * 2;\n  cout << y << endl;\n  return 0;\n}',
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(cppDebug.status).toBe('succeeded');
+    expect(cppDebug.steps.length).toBeGreaterThan(1);
+    expect(cppDebug.stdout.trim()).toBe('10');
+  });
+});
+

@@ -25,7 +25,10 @@ import type {
   SystemStorageInfo,
   ThemeMode,
 } from '../../types/ide';
-import { applyAppUpdate, getClientAppVersion } from '../../utils/appVersion';
+import {
+  getClientAppVersion,
+  type UpdateProgressState,
+} from '../../utils/appVersion';
 import { EDITOR_FONT_OPTIONS, findFontOption } from '../../utils/editorFonts';
 import { isRuntimeActive } from '../../utils/runtimeStatus';
 
@@ -35,12 +38,14 @@ interface SettingsModalProps {
   settings: AppSettings;
   runtimes: Record<string, RuntimeStatus>;
   backendStatus?: 'checking' | 'online' | 'offline';
+  backendMode?: 'checking' | 'native' | 'browser-builtin';
   backendError?: string | null;
   systemInfo: SystemStorageInfo | null;
   installingLanguageId: string | null;
   installResults: Record<string, RuntimeInstallResult>;
   updateInfo: AppUpdateCheckResult | null;
   isCheckingUpdates: boolean;
+  updateProgress?: UpdateProgressState | null;
   onClose: () => void;
   onChangeTheme: (theme: ThemeMode) => Promise<void>;
   onSaveSettings: (next: AppSettings) => Promise<void>;
@@ -48,6 +53,7 @@ interface SettingsModalProps {
   onRefreshRuntimes: () => Promise<void>;
   onInstallRuntime: (languageId: string) => Promise<RuntimeInstallResult>;
   onCheckForUpdates: (feedUrl?: string) => Promise<AppUpdateCheckResult>;
+  onApplyUpdate: () => Promise<void>;
   onCleanupTempFiles: () => Promise<{ removedEntries: number }>;
 }
 
@@ -57,12 +63,14 @@ export function SettingsModal({
   settings,
   runtimes,
   backendStatus = 'online',
+  backendMode = 'native',
   backendError = null,
   systemInfo,
   installingLanguageId,
   installResults,
   updateInfo,
   isCheckingUpdates,
+  updateProgress = null,
   onClose,
   onChangeTheme,
   onSaveSettings,
@@ -70,6 +78,7 @@ export function SettingsModal({
   onRefreshRuntimes,
   onInstallRuntime,
   onCheckForUpdates,
+  onApplyUpdate,
   onCleanupTempFiles,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<'settings' | 'runtimes' | 'updates'>(initialTab);
@@ -571,7 +580,30 @@ export function SettingsModal({
                 </button>
               </div>
 
-              {backendStatus === 'offline' && (
+              {backendMode === 'browser-builtin' && (
+                <div className="p-3 rounded-md border border-sky-500/30 bg-sky-500/10 text-xs space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-sky-400">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>Built-in Browser Engine Active (C, C++, Python Ready)</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleRefresh}
+                      disabled={refreshing}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-sky-500/40 bg-sky-600/80 hover:bg-sky-500 text-white font-medium disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
+                      <span>Detect Local Server</span>
+                    </button>
+                  </div>
+                  <p className="text-[var(--cf-text-muted)] leading-relaxed">
+                    Built-in C, C++, and Python run directly inside this app without a local server. Start CodeForge locally via the Portable Bundle (<code className="font-mono text-[var(--cf-text-primary)]">npm start</code>) or Desktop App to install and run Rust, Go, Java, and other external toolchains.
+                  </p>
+                </div>
+              )}
+
+              {backendStatus === 'offline' && backendMode !== 'browser-builtin' && (
                 <div className="p-3 rounded-md border border-amber-500/40 bg-amber-500/10 text-xs space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 font-semibold text-amber-400">
@@ -590,7 +622,7 @@ export function SettingsModal({
                   </div>
                   <p className="text-[var(--cf-text-muted)] leading-relaxed">
                     {backendError ??
-                      'CodeForge cannot detect or install local compilers without an active local Node/Tauri backend. Run locally via the Portable Bundle (npm start), use the native desktop app, or open your active dev session.'}
+                      'CodeForge cannot detect or install external compilers without an active local Node/Tauri backend. Run locally via the Portable Bundle (npm start) or use the native desktop app.'}
                   </p>
                 </div>
               )}
@@ -605,7 +637,8 @@ export function SettingsModal({
                   const pathOpen = expandedPathId === lang.id;
                   const logOpen = expandedLogId === lang.id;
                   const canShowInstall =
-                    !isReady && (Boolean(rt) || backendStatus !== 'checking');
+                    !isReady && !lang.builtin && (Boolean(rt) || backendStatus !== 'checking');
+                  const isBrowserGuideOnly = backendMode === 'browser-builtin';
                   return (
                     <div key={lang.id} className="p-3 bg-[var(--cf-bg-app)]/50 space-y-2.5">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -632,13 +665,9 @@ export function SettingsModal({
                               : isReady
                                 ? `${rt?.version ?? 'Detected'} (${rt?.resolvedPath ?? ''})`
                                 : rt?.missingDependency ??
-                                  (backendStatus === 'offline'
-                                    ? lang.builtin
-                                      ? `Built-in via local backend (${lang.binaries.join(' / ')}) — server offline`
-                                      : `Install ${lang.binaries.join(' / ')} locally`
-                                    : backendStatus === 'online'
-                                      ? `Missing runtime: ${lang.binaries.join(' or ')}`
-                                      : 'Checking...')}
+                                  (backendStatus === 'online'
+                                    ? `Missing runtime: ${lang.binaries.join(' or ')}`
+                                    : 'Checking...')}
                           </div>
                         </div>
 
@@ -653,10 +682,10 @@ export function SettingsModal({
                               <AlertTriangle className="w-3.5 h-3.5" />
                               <span>Path Invalid</span>
                             </span>
+                          ) : isBrowserGuideOnly ? (
+                            <span className="text-xs text-[var(--cf-text-muted)]">Local App</span>
                           ) : rt || backendStatus === 'online' ? (
                             <span className="text-xs text-[var(--cf-text-muted)]">Not installed</span>
-                          ) : backendStatus === 'offline' ? (
-                            <span className="text-xs text-amber-400">Server offline</span>
                           ) : (
                             <span className="text-xs text-[var(--cf-text-muted)]">Checking...</span>
                           )}
@@ -669,6 +698,8 @@ export function SettingsModal({
                                 const res = await onInstallRuntime(lang.id);
                                 if (res.success) {
                                   setNotice(`${lang.name} installed and ready (${res.method}).`);
+                                } else if (res.method === 'setup-guide') {
+                                  setExpandedLogId(logOpen ? null : lang.id);
                                 } else {
                                   setNotice(res.errorMessage ?? `Failed to install ${lang.name}.`);
                                   if (res.logs) {
@@ -676,14 +707,24 @@ export function SettingsModal({
                                   }
                                 }
                               }}
-                              className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50 disabled:pointer-events-none transition-colors"
+                              className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded disabled:opacity-50 disabled:pointer-events-none transition-colors ${
+                                isBrowserGuideOnly
+                                  ? 'border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] hover:bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
+                                  : 'bg-sky-600 hover:bg-sky-500 text-white'
+                              }`}
                             >
                               {isInstalling ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                               ) : (
                                 <Download className="w-3.5 h-3.5" />
                               )}
-                              <span>{isInstalling ? 'Installing...' : 'Install'}</span>
+                              <span>
+                                {isInstalling
+                                  ? 'Installing...'
+                                  : isBrowserGuideOnly
+                                    ? 'Setup Guide'
+                                    : 'Install'}
+                              </span>
                             </button>
                           )}
 
@@ -704,7 +745,9 @@ export function SettingsModal({
                           className={`px-2.5 py-2 rounded border text-xs space-y-1.5 ${
                             installRes.success
                               ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
-                              : 'border-rose-500/30 bg-rose-500/10 text-rose-400'
+                              : installRes.method === 'setup-guide' || installRes.method === 'offline-guide'
+                                ? 'border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-muted)]'
+                                : 'border-rose-500/30 bg-rose-500/10 text-rose-400'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
@@ -719,14 +762,14 @@ export function SettingsModal({
                               <button
                                 type="button"
                                 onClick={() => setExpandedLogId(logOpen ? null : lang.id)}
-                                className="text-[11px] font-medium underline shrink-0"
+                                className="text-[11px] font-medium underline shrink-0 text-sky-400"
                               >
-                                {logOpen ? 'Hide Logs' : 'View Logs'}
+                                {logOpen ? 'Hide Guide' : 'View Guide'}
                               </button>
                             )}
                           </div>
                           {logOpen && installRes.logs && (
-                            <pre className="max-h-40 overflow-auto p-2 rounded bg-[var(--cf-bg-panel)] border border-[var(--cf-border)] text-[11px] font-mono text-[var(--cf-text-primary)] whitespace-pre-wrap break-words">
+                            <pre className="max-h-40 overflow-auto p-2 rounded bg-[var(--cf-bg-app)] border border-[var(--cf-border)] text-[11px] font-mono text-[var(--cf-text-primary)] whitespace-pre-wrap break-words">
                               {installRes.logs}
                             </pre>
                           )}
@@ -873,7 +916,7 @@ export function SettingsModal({
                         {updateInfo.source}
                       </span>
 
-                      {updateInfo.status === 'update_available' && (
+                      {updateInfo.status === 'update_available' && !updateProgress?.active && (
                         <div className="flex items-center gap-2">
                           {updateInfo.downloadUrl && updateInfo.downloadUrl.startsWith('https://') ? (
                             <a
@@ -888,7 +931,7 @@ export function SettingsModal({
                           ) : (
                             <button
                               type="button"
-                              onClick={() => void applyAppUpdate()}
+                              onClick={() => void onApplyUpdate()}
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
                             >
                               <RefreshCw className="w-3 h-3" />
@@ -898,6 +941,23 @@ export function SettingsModal({
                         </div>
                       )}
                     </div>
+
+                    {updateProgress?.active && (
+                      <div className="pt-2 space-y-1.5 border-t border-[var(--cf-border)]">
+                        <div className="flex items-center justify-between text-[11px] font-mono">
+                          <span className="text-[var(--cf-text-primary)]">{updateProgress.stage}</span>
+                          <span className="font-semibold text-emerald-400">
+                            {updateProgress.percent}%
+                          </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-[var(--cf-bg-panel)] overflow-hidden border border-emerald-500/30">
+                          <div
+                            className="h-full bg-emerald-500 transition-all duration-150"
+                            style={{ width: `${updateProgress.percent}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="text-xs text-[var(--cf-text-muted)]">

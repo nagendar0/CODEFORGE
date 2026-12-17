@@ -1,6 +1,6 @@
 [package]
 name = "codeforge"
-version = "1.0.0"
+version = "1.1.0"
 description = "CodeForge — Lightweight Offline-First Multi-Language Compiler IDE"
 authors = ["CodeForge Contributors"]
 edition = "2021"

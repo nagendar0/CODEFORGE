@@ -21,7 +21,20 @@ export interface DownloadPackageDescriptor {
   directBinaryUrl?: string;
 }
 
-const APP_VERSION = '1.0.0';
+function resolveAppVersion(): string {
+  try {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: string };
+    if (parsed.version && typeof parsed.version === 'string') {
+      return parsed.version.trim().replace(/^v/i, '');
+    }
+  } catch {
+    // ignore read failure
+  }
+  return '1.1.0';
+}
+
+const APP_VERSION = resolveAppVersion();
 const BUNDLE_CACHE_DIR = path.resolve(path.join(os.tmpdir(), 'codeforge-dist-bundle'));
 const SOURCE_ARCHIVE_NAME = `CodeForge-${APP_VERSION}-source.tar.gz`;
 
@@ -168,10 +181,10 @@ export async function getDownloadManifest(_origin: string): Promise<DownloadPack
       sizeBytes: source.sizeBytes,
       sha256: source.sha256,
       installMode: 'archive',
-      launchSteps: [
-        'Extract CodeForge-1.0.0-source.tar.gz into any folder.',
-        'Run npm install && npm start to launch locally or npm run tauri:build for native binaries.',
-      ],
+    launchSteps: [
+      `Extract ${SOURCE_ARCHIVE_NAME} into any folder.`,
+      'Run npm install && npm start to launch locally or npm run tauri:build for native binaries.',
+    ],
     },
   ];
 }

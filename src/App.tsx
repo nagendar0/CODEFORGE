@@ -23,7 +23,12 @@ import { BottomToolbar } from './components/Toolbar/BottomToolbar';
 import { LANGUAGE_MAP, LANGUAGES } from './data/languages';
 import { isRunningAsInstalledApp, usePWAInstall } from './hooks/usePWAInstall';
 import { ideBridge, isBackendUnavailableError } from './services/bridge';
-import { applyAppUpdate, getClientAppVersion } from './utils/appVersion';
+import {
+  applyAppUpdateWithProgress,
+  getClientAppVersion,
+  type UpdateProgressState,
+} from './utils/appVersion';
+import { isBrowserBuiltinLanguage } from './utils/browserRuntime';
 import { isRuntimeActive } from './utils/runtimeStatus';
 import type {
   AppSettings,
@@ -117,6 +122,7 @@ export default function App() {
 
   const [runtimes, setRuntimes] = useState<Record<string, RuntimeStatus>>({});
   const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking');
+  const [backendMode, setBackendMode] = useState<'checking' | 'native' | 'browser-builtin'>('checking');
   const [backendError, setBackendError] = useState<string | null>(null);
   const [recentLanguageIds, setRecentLanguageIds] = useState<string[]>([]);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
@@ -133,6 +139,7 @@ export default function App() {
   const [installResults, setInstallResults] = useState<Record<string, RuntimeInstallResult>>({});
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressState | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
 
@@ -248,10 +255,12 @@ export default function App() {
       for (const rt of runtimesRes.value) rtMap[rt.languageId] = rt;
       setRuntimes(rtMap);
       setBackendStatus('online');
+      setBackendMode(ideBridge.getBackendMode());
       setBackendError(null);
     } else {
       const reason = runtimesRes.reason;
       setBackendStatus('offline');
+      setBackendMode('browser-builtin');
       setBackendError(
         reason instanceof Error
           ? reason.message
@@ -652,6 +661,7 @@ export default function App() {
       const msg = err instanceof Error ? err.message : 'Debug failed.';
       const backendDown = isBackendUnavailableError(err);
       if (backendDown) {
+        setBackendMode(ideBridge.getBackendMode());
         setBackendStatus('offline');
         setBackendError(msg);
       }
@@ -739,6 +749,7 @@ export default function App() {
       const msg = err instanceof Error ? err.message : 'Execution failed.';
       const backendDown = isBackendUnavailableError(err);
       if (backendDown) {
+        setBackendMode(ideBridge.getBackendMode());
         setBackendStatus('offline');
         setBackendError(msg);
       }
@@ -837,9 +848,11 @@ export default function App() {
         if (res.runtime) {
           setRuntimes((prev) => ({ ...prev, [targetLangId]: res.runtime }));
         }
+        const detectedMode = ideBridge.getBackendMode();
+        setBackendMode(detectedMode);
         setBackendStatus('online');
         setBackendError(null);
-        if (res.success) {
+        if (res.success && detectedMode === 'native') {
           const updatedRuntimes = await ideBridge.detectRuntimes(true);
           const map: Record<string, RuntimeStatus> = {};
           for (const rt of updatedRuntimes) map[rt.languageId] = rt;
@@ -850,6 +863,7 @@ export default function App() {
         const backendDown = isBackendUnavailableError(err);
         if (backendDown) {
           setBackendStatus('offline');
+          setBackendMode('browser-builtin');
           const msg =
             err instanceof Error
               ? err.message
@@ -936,6 +950,14 @@ export default function App() {
     },
     [settings.updateFeedUrl],
   );
+
+  const handleApplyUpdate = useCallback(async () => {
+    if (updateProgress?.active) return;
+    await applyAppUpdateWithProgress(
+      (state) => setUpdateProgress(state),
+      updateInfo?.latestVersion ?? null,
+    );
+  }, [updateProgress?.active, updateInfo?.latestVersion]);
 
   // Horizontal divider drag
   const startHorizontalResize = (e: React.MouseEvent) => {
@@ -1116,62 +1138,83 @@ export default function App() {
         </nav>
       </header>
 
-      {/* Update Notification Banner (shown only when a newer release/version is available) */}
-      {updateInfo?.status === 'update_available' &&
-        updateInfo.latestVersion &&
-        dismissedUpdateVersion !== updateInfo.latestVersion && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-emerald-500/40 bg-emerald-500/10 text-xs shrink-0"
-          >
+      {/* Update Notification Banner (shown when a newer release is available or actively updating) */}
+      {(updateProgress?.active ||
+        (updateInfo?.status === 'update_available' &&
+          updateInfo.latestVersion &&
+          dismissedUpdateVersion !== updateInfo.latestVersion)) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="px-3 py-2 border-b border-emerald-500/40 bg-emerald-500/10 text-xs shrink-0 space-y-1.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <ArrowUpCircle className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span className="font-semibold text-[var(--cf-text-primary)]">
-                New version available: v{updateInfo.latestVersion}
-              </span>
-              <span className="text-[var(--cf-text-muted)] hidden sm:inline truncate">
-                (Current: v{updateInfo.currentVersion} · Source: {updateInfo.source})
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {updateInfo.downloadUrl && updateInfo.downloadUrl.startsWith('https://') ? (
-                <a
-                  href={updateInfo.downloadUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
-                >
-                  Get Update
-                </a>
+              {updateProgress?.active ? (
+                <span className="font-semibold text-[var(--cf-text-primary)]">
+                  {updateProgress.stage} ({updateProgress.percent}%)
+                </span>
               ) : (
+                <>
+                  <span className="font-semibold text-[var(--cf-text-primary)]">
+                    New version available: v{updateInfo?.latestVersion}
+                  </span>
+                  <span className="text-[var(--cf-text-muted)] hidden sm:inline truncate">
+                    (Current: v{updateInfo?.currentVersion} · Source: {updateInfo?.source})
+                  </span>
+                </>
+              )}
+            </div>
+            {!updateProgress?.active && updateInfo && (
+              <div className="flex items-center gap-2 shrink-0">
+                {updateInfo.downloadUrl && updateInfo.downloadUrl.startsWith('https://') ? (
+                  <a
+                    href={updateInfo.downloadUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+                  >
+                    Get Update
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleApplyUpdate()}
+                    className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+                  >
+                    Update &amp; Reload
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => void applyAppUpdate()}
-                  className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+                  onClick={() => setSettingsModal({ open: true, tab: 'updates' })}
+                  className="px-2 py-0.5 rounded border border-[var(--cf-border)] text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] transition-colors"
                 >
-                  Update &amp; Reload
+                  Details
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSettingsModal({ open: true, tab: 'updates' })}
-                className="px-2 py-0.5 rounded border border-[var(--cf-border)] text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] transition-colors"
-              >
-                Details
-              </button>
-              <button
-                type="button"
-                onClick={() => setDismissedUpdateVersion(updateInfo.latestVersion)}
-                aria-label="Dismiss update notification"
-                title="Dismiss"
-                className="p-0.5 rounded text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => setDismissedUpdateVersion(updateInfo.latestVersion)}
+                  aria-label="Dismiss update notification"
+                  title="Dismiss"
+                  className="p-0.5 rounded text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
           </div>
-        )}
+          {updateProgress?.active && (
+            <div className="w-full h-1.5 rounded-full bg-[var(--cf-bg-panel)] overflow-hidden border border-emerald-500/30">
+              <div
+                className="h-full bg-emerald-500 transition-all duration-150"
+                style={{ width: `${updateProgress.percent}%` }}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Mobile Tab Switcher */}
       {!isFullscreenEditor && (
@@ -1358,7 +1401,13 @@ export default function App() {
                 debugStepIndex={activeDebugStepIndex}
                 result={result}
                 runtime={runtimes[activeLanguage.id]}
-                backendStatus={backendStatus}
+                backendStatus={
+                  backendMode === 'browser-builtin'
+                    ? isBrowserBuiltinLanguage(activeLanguage.id)
+                      ? 'online'
+                      : 'offline'
+                    : backendStatus
+                }
                 backendError={backendError}
                 isInstallingRuntime={installingLanguageId === activeLanguage.id}
                 installResult={installResults[activeLanguage.id]}
@@ -1484,12 +1533,14 @@ export default function App() {
         settings={settings}
         runtimes={runtimes}
         backendStatus={backendStatus}
+        backendMode={backendMode}
         backendError={backendError}
         systemInfo={systemInfo}
         installingLanguageId={installingLanguageId}
         installResults={installResults}
         updateInfo={updateInfo}
         isCheckingUpdates={isCheckingUpdates}
+        updateProgress={updateProgress}
         onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
         onChangeTheme={async (nextTheme) => {
           const nextSettings = { ...settings, theme: nextTheme };
@@ -1515,10 +1566,12 @@ export default function App() {
             for (const rt of updatedRuntimes) map[rt.languageId] = rt;
             setRuntimes(map);
             setBackendStatus('online');
+            setBackendMode(ideBridge.getBackendMode());
             setBackendError(null);
           } catch (err) {
             if (isBackendUnavailableError(err)) {
               setBackendStatus('offline');
+              setBackendMode('browser-builtin');
               setBackendError(err instanceof Error ? err.message : 'Unable to reach compiler server.');
               return;
             }
@@ -1544,16 +1597,19 @@ export default function App() {
             for (const rt of updatedRuntimes) map[rt.languageId] = rt;
             setRuntimes(map);
             setBackendStatus('online');
+            setBackendMode(ideBridge.getBackendMode());
             setBackendError(null);
           } catch (err) {
             const msg = err instanceof Error ? err.message : 'Unable to reach compiler server.';
             setBackendStatus('offline');
+            setBackendMode('browser-builtin');
             setBackendError(msg);
             throw err;
           }
         }}
         onInstallRuntime={handleInstallRuntime}
         onCheckForUpdates={handleCheckForUpdates}
+        onApplyUpdate={handleApplyUpdate}
         onCleanupTempFiles={async () => {
           const cleaned = await ideBridge.cleanupTempFiles();
           const info = await ideBridge.getSystemInfo();

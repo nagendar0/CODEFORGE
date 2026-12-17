@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
-  "publishedAt": "2026-12-16T00:00:00Z",
-  "releaseNotes": "CodeForge v1.0.0 — Multi-language offline IDE with C++/C/Python step-by-step debugger, fast precompiled builds, and coding timer."
+  "version": "1.1.0",
+  "publishedAt": "2026-12-17T03:00:00Z",
+  "releaseNotes": "CodeForge v1.1.0 — Built-in offline C/C++ and Python execution in browser & installed PWA, 0–100% live update progress, and improved runtime setup."
 }

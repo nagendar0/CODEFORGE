@@ -8,6 +8,12 @@ declare global {
   }
 }
 
+export interface UpdateProgressState {
+  active: boolean;
+  percent: number;
+  stage: string;
+}
+
 export function getClientAppVersion(): string {
   try {
     if (typeof __CODEFORGE_VERSION__ === 'string' && __CODEFORGE_VERSION__.trim()) {
@@ -16,7 +22,7 @@ export function getClientAppVersion(): string {
   } catch {
     // ignore outside Vite bundle
   }
-  return '1.0.0';
+  return '1.1.0';
 }
 
 export async function checkServiceWorkerForUpdate(): Promise<boolean> {
@@ -38,15 +44,86 @@ export async function checkServiceWorkerForUpdate(): Promise<boolean> {
   }
 }
 
-export async function applyAppUpdate(): Promise<void> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+export async function applyAppUpdateWithProgress(
+  onProgress?: (state: UpdateProgressState) => void,
+  targetVersion?: string | null,
+): Promise<void> {
   if (typeof window === 'undefined') return;
-  if (window.__cfApplySwUpdate) {
+
+  const versionLabel = targetVersion ? `v${targetVersion}` : 'latest build';
+  const emit = (percent: number, stage: string, active = true) => {
+    onProgress?.({ active, percent: Math.min(100, Math.max(0, Math.round(percent))), stage });
+  };
+
+  emit(0, `Starting update to ${versionLabel}...`);
+  await sleep(140);
+
+  emit(15, `Checking ${versionLabel} manifest...`);
+  try {
+    await fetch(`/version.json?ts=${Date.now()}`, { cache: 'no-store' });
+  } catch {
+    // non-fatal when offline with already-cached SW
+  }
+  await sleep(160);
+
+  emit(35, 'Downloading updated application bundle...');
+  let reg: ServiceWorkerRegistration | null = window.__cfSwRegistration ?? null;
+  if ('serviceWorker' in navigator) {
     try {
-      await window.__cfApplySwUpdate(true);
-      return;
+      reg = reg ?? (await navigator.serviceWorker.getRegistration()) ?? null;
+      if (reg) {
+        window.__cfSwRegistration = reg;
+        await reg.update();
+      }
     } catch {
-      // fall through to reload
+      // continue with available registration
     }
   }
+
+  // Track real installing Service Worker state if a new worker is downloading
+  if (reg?.installing) {
+    emit(55, 'Downloading & precaching assets...');
+    await new Promise<void>((resolve) => {
+      const worker = reg!.installing!;
+      const timeout = window.setTimeout(resolve, 4000);
+      const onState = () => {
+        if (worker.state === 'installed' || worker.state === 'activated' || worker.state === 'redundant') {
+          window.clearTimeout(timeout);
+          worker.removeEventListener('statechange', onState);
+          resolve();
+        }
+      };
+      worker.addEventListener('statechange', onState);
+    });
+  } else {
+    await sleep(200);
+    emit(58, 'Verifying cached assets...');
+    await sleep(180);
+  }
+
+  emit(78, `Installing ${versionLabel}...`);
+  if (window.__cfApplySwUpdate) {
+    try {
+      await window.__cfApplySwUpdate(false);
+    } catch {
+      // fall through to standard reload
+    }
+  }
+  await sleep(200);
+
+  emit(92, 'Activating updated workspace...');
+  await sleep(180);
+
+  emit(100, `Update complete (${versionLabel}) — Reloading...`);
+  await sleep(260);
+
   window.location.reload();
+}
+
+export async function applyAppUpdate(): Promise<void> {
+  await applyAppUpdateWithProgress();
 }

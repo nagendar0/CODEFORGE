@@ -11,11 +11,42 @@ import type {
   SnippetFolder,
   SystemStorageInfo,
 } from '../types/ide';
+import { LANGUAGE_MAP } from '../data/languages';
 import {
   checkServiceWorkerForUpdate,
   getClientAppVersion,
 } from '../utils/appVersion';
+import {
+  debugInBrowser,
+  executeInBrowser,
+  getBrowserBuiltinRuntimes,
+  isBrowserBuiltinLanguage,
+} from '../utils/browserRuntime';
 import { normalizeRuntimeList, normalizeRuntimeStatus } from '../utils/runtimeStatus';
+
+const LOCAL_SNIPPETS_KEY = 'codeforge_offline_snippets_v1';
+const LOCAL_FOLDERS_KEY = 'codeforge_offline_folders_v1';
+const LOCAL_RECENTS_KEY = 'codeforge_offline_recents_v1';
+
+function readJsonStorage<T>(key: string, fallback: T): T {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonStorage<T>(key: string, value: T): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+let cachedBackendMode: 'checking' | 'native' | 'browser-builtin' = 'checking';
 
 function isTauriRuntime(): boolean {
   return (
@@ -123,15 +154,29 @@ export const ideBridge = {
     return isTauriRuntime();
   },
 
+  getBackendMode(): 'checking' | 'native' | 'browser-builtin' {
+    return cachedBackendMode;
+  },
+
   async detectRuntimes(refresh = false): Promise<RuntimeStatus[]> {
     if (isTauriRuntime()) {
+      cachedBackendMode = 'native';
       const raw = await tauriInvoke<unknown>('detect_runtimes', { refresh });
       return normalizeRuntimeList(raw);
     }
-    const data = await httpJson<unknown>(
-      `/api/runtimes${refresh ? '?refresh=1' : ''}`,
-    );
-    return normalizeRuntimeList(data);
+    try {
+      const data = await httpJson<unknown>(
+        `/api/runtimes${refresh ? '?refresh=1' : ''}`,
+      );
+      cachedBackendMode = 'native';
+      return normalizeRuntimeList(data);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        cachedBackendMode = 'browser-builtin';
+        return getBrowserBuiltinRuntimes();
+      }
+      throw err;
+    }
   },
 
   async installRuntime(languageId: string): Promise<RuntimeInstallResult> {
@@ -140,93 +185,197 @@ export const ideBridge = {
       const normalized = normalizeRuntimeStatus(res.runtime);
       return normalized ? { ...res, runtime: normalized } : res;
     }
-    const data = await httpJson<{ installResult: RuntimeInstallResult }>(
-      '/api/runtimes/install',
-      {
-        method: 'POST',
-        body: JSON.stringify({ languageId }),
-      },
-      300_000,
-    );
-    const normalized = normalizeRuntimeStatus(data.installResult?.runtime);
-    return normalized
-      ? { ...data.installResult, runtime: normalized }
-      : data.installResult;
+    try {
+      const data = await httpJson<{ installResult: RuntimeInstallResult }>(
+        '/api/runtimes/install',
+        {
+          method: 'POST',
+          body: JSON.stringify({ languageId }),
+        },
+        300_000,
+      );
+      cachedBackendMode = 'native';
+      const normalized = normalizeRuntimeStatus(data.installResult?.runtime);
+      return normalized
+        ? { ...data.installResult, runtime: normalized }
+        : data.installResult;
+    } catch (err) {
+      if (!isBackendUnavailableError(err)) throw err;
+      cachedBackendMode = 'browser-builtin';
+      const builtinRuntimes = getBrowserBuiltinRuntimes();
+      const rt = builtinRuntimes.find((r) => r.languageId === languageId)!;
+      if (isBrowserBuiltinLanguage(languageId)) {
+        return {
+          languageId,
+          success: true,
+          alreadyInstalled: true,
+          method: 'built-in',
+          logs: `${LANGUAGE_MAP[languageId]?.name ?? languageId} is already built into CodeForge and ready to run.`,
+          errorMessage: null,
+          runtime: rt,
+        };
+      }
+      const langDef = LANGUAGE_MAP[languageId];
+      const guide = langDef
+        ? [
+            `Windows: ${langDef.installGuide.windows}`,
+            `macOS: ${langDef.installGuide.macos}`,
+            `Linux: ${langDef.installGuide.linux}`,
+            '',
+            'Note: In this browser-only session, C, C++, and Python run built-in.',
+            'To install & run external compilers locally, start CodeForge via the Portable Bundle (npm start) or Desktop App.',
+          ].join('\n')
+        : '';
+      return {
+        languageId,
+        success: false,
+        method: 'setup-guide',
+        logs: guide,
+        errorMessage: `Local desktop or Node server needed to auto-install ${langDef?.name ?? languageId}.`,
+        runtime: rt,
+      };
+    }
   },
 
   async executeProgram(request: ExecutionRequest): Promise<ExecutionResult> {
     if (isTauriRuntime()) {
       return tauriInvoke<ExecutionResult>('execute_program', { request });
     }
-    const data = await httpJson<{ result: ExecutionResult }>(
-      '/api/execute',
-      {
-        method: 'POST',
-        body: JSON.stringify(request),
-      },
-      90_000,
-    );
-    return data.result;
+    try {
+      const data = await httpJson<{ result: ExecutionResult }>(
+        '/api/execute',
+        {
+          method: 'POST',
+          body: JSON.stringify(request),
+        },
+        90_000,
+      );
+      cachedBackendMode = 'native';
+      return data.result;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        cachedBackendMode = 'browser-builtin';
+        if (isBrowserBuiltinLanguage(request.languageId)) {
+          return executeInBrowser(request);
+        }
+      }
+      throw err;
+    }
   },
 
   async debugProgram(request: ExecutionRequest): Promise<DebugTraceResult> {
-    const data = await httpJson<{ trace: DebugTraceResult }>(
-      '/api/debug',
-      {
-        method: 'POST',
-        body: JSON.stringify(request),
-      },
-      90_000,
-    );
-    return data.trace;
+    try {
+      const data = await httpJson<{ trace: DebugTraceResult }>(
+        '/api/debug',
+        {
+          method: 'POST',
+          body: JSON.stringify(request),
+        },
+        90_000,
+      );
+      cachedBackendMode = 'native';
+      return data.trace;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        cachedBackendMode = 'browser-builtin';
+        if (isBrowserBuiltinLanguage(request.languageId)) {
+          return debugInBrowser(request);
+        }
+      }
+      throw err;
+    }
   },
 
   async stopExecution(jobId: string): Promise<boolean> {
     if (isTauriRuntime()) {
       return tauriInvoke<boolean>('stop_execution', { jobId });
     }
-    const data = await httpJson<{ stopped: boolean }>(`/api/execute/${encodeURIComponent(jobId)}/stop`, {
-      method: 'POST',
-    });
-    return data.stopped;
+    try {
+      const data = await httpJson<{ stopped: boolean }>(
+        `/api/execute/${encodeURIComponent(jobId)}/stop`,
+        { method: 'POST' },
+      );
+      return data.stopped;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) return false;
+      throw err;
+    }
   },
 
   async getRecentLanguages(): Promise<string[]> {
     if (isTauriRuntime()) {
       return tauriInvoke<string[]>('get_recent_languages');
     }
-    const data = await httpJson<{ recentLanguages: string[] }>('/api/recent-languages');
-    return data.recentLanguages;
+    try {
+      const data = await httpJson<{ recentLanguages: string[] }>('/api/recent-languages');
+      return data.recentLanguages;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return readJsonStorage<string[]>(LOCAL_RECENTS_KEY, ['cpp', 'python']);
+      }
+      throw err;
+    }
   },
 
   async recordRecentLanguage(languageId: string): Promise<string[]> {
     if (isTauriRuntime()) {
       return tauriInvoke<string[]>('record_recent_language', { languageId });
     }
-    const data = await httpJson<{ recentLanguages: string[] }>('/api/recent-languages', {
-      method: 'POST',
-      body: JSON.stringify({ languageId }),
-    });
-    return data.recentLanguages;
+    try {
+      const data = await httpJson<{ recentLanguages: string[] }>('/api/recent-languages', {
+        method: 'POST',
+        body: JSON.stringify({ languageId }),
+      });
+      return data.recentLanguages;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        const current = readJsonStorage<string[]>(LOCAL_RECENTS_KEY, ['cpp', 'python']);
+        const next = [languageId, ...current.filter((id) => id !== languageId)].slice(0, 8);
+        writeJsonStorage(LOCAL_RECENTS_KEY, next);
+        return next;
+      }
+      throw err;
+    }
   },
 
   async listFolders(): Promise<SnippetFolder[]> {
     if (isTauriRuntime()) {
       return tauriInvoke<SnippetFolder[]>('list_folders');
     }
-    const data = await httpJson<{ folders: SnippetFolder[] }>('/api/folders');
-    return data.folders;
+    try {
+      const data = await httpJson<{ folders: SnippetFolder[] }>('/api/folders');
+      return data.folders;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return readJsonStorage<SnippetFolder[]>(LOCAL_FOLDERS_KEY, []);
+      }
+      throw err;
+    }
   },
 
   async createFolder(name: string): Promise<SnippetFolder> {
     if (isTauriRuntime()) {
       return tauriInvoke<SnippetFolder>('create_folder', { name });
     }
-    const data = await httpJson<{ folder: SnippetFolder }>('/api/folders', {
-      method: 'POST',
-      body: JSON.stringify({ name }),
-    });
-    return data.folder;
+    try {
+      const data = await httpJson<{ folder: SnippetFolder }>('/api/folders', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      return data.folder;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        const folder: SnippetFolder = {
+          id: `fld-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: name.trim(),
+          createdAt: new Date().toISOString(),
+        };
+        const folders = readJsonStorage<SnippetFolder[]>(LOCAL_FOLDERS_KEY, []);
+        writeJsonStorage(LOCAL_FOLDERS_KEY, [...folders, folder]);
+        return folder;
+      }
+      throw err;
+    }
   },
 
   async deleteFolder(id: string): Promise<void> {
@@ -234,15 +383,39 @@ export const ideBridge = {
       await tauriInvoke('delete_folder', { id });
       return;
     }
-    await httpJson(`/api/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    try {
+      await httpJson(`/api/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        const folders = readJsonStorage<SnippetFolder[]>(LOCAL_FOLDERS_KEY, []);
+        writeJsonStorage(
+          LOCAL_FOLDERS_KEY,
+          folders.filter((f) => f.id !== id),
+        );
+        const snippets = readJsonStorage<Snippet[]>(LOCAL_SNIPPETS_KEY, []);
+        writeJsonStorage(
+          LOCAL_SNIPPETS_KEY,
+          snippets.map((s) => (s.folderId === id ? { ...s, folderId: null } : s)),
+        );
+        return;
+      }
+      throw err;
+    }
   },
 
   async listSnippets(): Promise<Snippet[]> {
     if (isTauriRuntime()) {
       return tauriInvoke<Snippet[]>('list_snippets');
     }
-    const data = await httpJson<{ snippets: Snippet[] }>('/api/snippets');
-    return data.snippets;
+    try {
+      const data = await httpJson<{ snippets: Snippet[] }>('/api/snippets');
+      return data.snippets;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return readJsonStorage<Snippet[]>(LOCAL_SNIPPETS_KEY, []);
+      }
+      throw err;
+    }
   },
 
   async createSnippet(input: {
@@ -257,11 +430,34 @@ export const ideBridge = {
     if (isTauriRuntime()) {
       return tauriInvoke<Snippet>('create_snippet', { input });
     }
-    const data = await httpJson<{ snippet: Snippet }>('/api/snippets', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
-    return data.snippet;
+    try {
+      const data = await httpJson<{ snippet: Snippet }>('/api/snippets', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      return data.snippet;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        const now = new Date().toISOString();
+        const snippet: Snippet = {
+          id: `snp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          title: input.title,
+          languageId: input.languageId,
+          code: input.code,
+          stdin: input.stdin,
+          description: input.description,
+          tags: input.tags,
+          folderId: input.folderId,
+          createdAt: now,
+          updatedAt: now,
+          lastOpenedAt: now,
+        };
+        const snippets = readJsonStorage<Snippet[]>(LOCAL_SNIPPETS_KEY, []);
+        writeJsonStorage(LOCAL_SNIPPETS_KEY, [snippet, ...snippets]);
+        return snippet;
+      }
+      throw err;
+    }
   },
 
   async updateSnippet(
@@ -279,21 +475,43 @@ export const ideBridge = {
     if (isTauriRuntime()) {
       return tauriInvoke<Snippet>('update_snippet', { id, input });
     }
-    const data = await httpJson<{ snippet: Snippet }>(`/api/snippets/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(input),
-    });
-    return data.snippet;
+    try {
+      const data = await httpJson<{ snippet: Snippet }>(`/api/snippets/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      });
+      return data.snippet;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        const snippets = readJsonStorage<Snippet[]>(LOCAL_SNIPPETS_KEY, []);
+        const idx = snippets.findIndex((s) => s.id === id);
+        if (idx < 0) throw new Error('Snippet not found');
+        const updated: Snippet = {
+          ...snippets[idx],
+          ...input,
+          updatedAt: new Date().toISOString(),
+        };
+        snippets[idx] = updated;
+        writeJsonStorage(LOCAL_SNIPPETS_KEY, snippets);
+        return updated;
+      }
+      throw err;
+    }
   },
 
   async markSnippetOpened(id: string): Promise<Snippet | null> {
     if (isTauriRuntime()) {
       return null;
     }
-    const data = await httpJson<{ snippet: Snippet }>(`/api/snippets/${encodeURIComponent(id)}/open`, {
-      method: 'POST',
-    });
-    return data.snippet;
+    try {
+      const data = await httpJson<{ snippet: Snippet }>(`/api/snippets/${encodeURIComponent(id)}/open`, {
+        method: 'POST',
+      });
+      return data.snippet;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) return null;
+      throw err;
+    }
   },
 
   async duplicateSnippet(id: string): Promise<Snippet> {
@@ -311,28 +529,70 @@ export const ideBridge = {
         folderId: target.folderId,
       });
     }
-    const data = await httpJson<{ snippet: Snippet }>(`/api/snippets/${encodeURIComponent(id)}/duplicate`, {
-      method: 'POST',
-    });
-    return data.snippet;
+    try {
+      const data = await httpJson<{ snippet: Snippet }>(`/api/snippets/${encodeURIComponent(id)}/duplicate`, {
+        method: 'POST',
+      });
+      return data.snippet;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        const list = readJsonStorage<Snippet[]>(LOCAL_SNIPPETS_KEY, []);
+        const target = list.find((s) => s.id === id);
+        if (!target) throw new Error('Snippet not found');
+        return this.createSnippet({
+          title: `${target.title} (Copy)`,
+          languageId: target.languageId,
+          code: target.code,
+          stdin: target.stdin,
+          description: target.description,
+          tags: target.tags,
+          folderId: target.folderId,
+        });
+      }
+      throw err;
+    }
   },
 
   async deleteSnippet(id: string): Promise<boolean> {
     if (isTauriRuntime()) {
       return tauriInvoke<boolean>('delete_snippet', { id });
     }
-    const data = await httpJson<{ deleted: boolean }>(`/api/snippets/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
-    return data.deleted;
+    try {
+      const data = await httpJson<{ deleted: boolean }>(`/api/snippets/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      return data.deleted;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        const list = readJsonStorage<Snippet[]>(LOCAL_SNIPPETS_KEY, []);
+        writeJsonStorage(
+          LOCAL_SNIPPETS_KEY,
+          list.filter((s) => s.id !== id),
+        );
+        return true;
+      }
+      throw err;
+    }
   },
 
   async exportBackup(): Promise<SnippetBackupPayload> {
     if (isTauriRuntime()) {
       return tauriInvoke<SnippetBackupPayload>('export_backup');
     }
-    const data = await httpJson<{ backup: SnippetBackupPayload }>('/api/backup');
-    return data.backup;
+    try {
+      const data = await httpJson<{ backup: SnippetBackupPayload }>('/api/backup');
+      return data.backup;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          folders: readJsonStorage<SnippetFolder[]>(LOCAL_FOLDERS_KEY, []),
+          snippets: readJsonStorage<Snippet[]>(LOCAL_SNIPPETS_KEY, []),
+        };
+      }
+      throw err;
+    }
   },
 
   async restoreBackup(backup: SnippetBackupPayload): Promise<{ foldersRestored: number; snippetsRestored: number }> {
@@ -340,10 +600,21 @@ export const ideBridge = {
       const [foldersRestored, snippetsRestored] = await tauriInvoke<[number, number]>('restore_backup', { backup });
       return { foldersRestored, snippetsRestored };
     }
-    return httpJson<{ foldersRestored: number; snippetsRestored: number }>('/api/backup/restore', {
-      method: 'POST',
-      body: JSON.stringify({ backup }),
-    });
+    try {
+      return await httpJson<{ foldersRestored: number; snippetsRestored: number }>('/api/backup/restore', {
+        method: 'POST',
+        body: JSON.stringify({ backup }),
+      });
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        const folders = Array.isArray(backup.folders) ? backup.folders : [];
+        const snippets = Array.isArray(backup.snippets) ? backup.snippets : [];
+        writeJsonStorage(LOCAL_FOLDERS_KEY, folders);
+        writeJsonStorage(LOCAL_SNIPPETS_KEY, snippets);
+        return { foldersRestored: folders.length, snippetsRestored: snippets.length };
+      }
+      throw err;
+    }
   },
 
   async getSettings(): Promise<AppSettings> {
