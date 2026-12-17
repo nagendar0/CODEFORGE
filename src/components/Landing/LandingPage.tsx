@@ -148,19 +148,97 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [copiedHash, setCopiedHash] = useState(false);
 
+  const saveBlob = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  const buildFallbackScript = (target: Exclude<DownloadTargetId, 'source'>, origin: string): string => {
+    const sourceUrl = `${origin}/downloads/CodeForge-1.0.0-source.tar.gz`;
+    if (target === 'win') {
+      return `# CodeForge Desktop v1.0.0 — Windows Installer & Builder
+$ErrorActionPreference = "Stop"
+$InstallDir = Join-Path $env:LOCALAPPDATA "CodeForge"
+$SourceArchive = Join-Path $env:TEMP "CodeForge-1.0.0-source.tar.gz"
+$SourceUrl = "${sourceUrl}"
+Write-Host "=== CodeForge v1.0.0 Windows Desktop Setup ===" -ForegroundColor Cyan
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+  winget install --id OpenJS.NodeJS.LTS --silent --accept-package-agreements --accept-source-agreements
+}
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+  winget install --id Rustlang.Rustup --silent --accept-package-agreements --accept-source-agreements
+}
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+Invoke-WebRequest -Uri $SourceUrl -OutFile $SourceArchive
+tar -xzf $SourceArchive -C $InstallDir
+Push-Location $InstallDir
+try {
+  npm install
+  npm run tauri:build
+} finally {
+  Pop-Location
+}
+`;
+    }
+    if (target === 'macos') {
+      return `#!/usr/bin/env bash
+set -euo pipefail
+INSTALL_DIR="$HOME/Applications/CodeForge-Source"
+ARCHIVE="/tmp/CodeForge-1.0.0-source.tar.gz"
+SOURCE_URL="${sourceUrl}"
+mkdir -p "$INSTALL_DIR"
+curl -fL "$SOURCE_URL" -o "$ARCHIVE"
+tar -xzf "$ARCHIVE" -C "$INSTALL_DIR"
+cd "$INSTALL_DIR"
+npm install
+npm run tauri:build
+`;
+    }
+    return `#!/usr/bin/env bash
+set -euo pipefail
+INSTALL_DIR="$HOME/.local/share/codeforge-desktop"
+ARCHIVE="/tmp/CodeForge-1.0.0-source.tar.gz"
+SOURCE_URL="${sourceUrl}"
+mkdir -p "$INSTALL_DIR"
+curl -fL "$SOURCE_URL" -o "$ARCHIVE"
+tar -xzf "$ARCHIVE" -C "$INSTALL_DIR"
+cd "$INSTALL_DIR"
+npm install
+npm run tauri:build
+`;
+  };
+
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/download/manifest')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { packages?: DownloadPackageDescriptor[] } | null) => {
-        if (!cancelled && data?.packages && data.packages.length > 0) {
-          setPackages(data.packages);
-          setManifestReady(true);
+    async function loadManifest() {
+      const candidates = ['/api/download/manifest', '/downloads/manifest.json'];
+      for (const endpoint of candidates) {
+        try {
+          const res = await fetch(endpoint);
+          const contentType = res.headers.get('content-type') ?? '';
+          if (res.ok && contentType.includes('application/json')) {
+            const data = (await res.json()) as { packages?: DownloadPackageDescriptor[] };
+            if (!cancelled && data?.packages && data.packages.length > 0) {
+              setPackages(data.packages);
+              setManifestReady(true);
+              return;
+            }
+          }
+        } catch {
+          // try next manifest endpoint
         }
-      })
-      .catch(() => {
-        // fallback descriptors stay active if offline static build
-      });
+      }
+      if (!cancelled) {
+        setManifestReady(true);
+      }
+    }
+    void loadManifest();
     return () => {
       cancelled = true;
     };
@@ -193,29 +271,66 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
     const fallbackName = pkg?.filename ?? `CodeForge-1.0.0-${target}`;
 
     try {
-      const res = await fetch(`/api/download/package/${encodeURIComponent(target)}`);
-      if (!res.ok) {
-        throw new Error(`Download failed (${res.status})`);
+      const apiRes = await fetch(`/api/download/package/${encodeURIComponent(target)}`);
+      const apiType = (apiRes.headers.get('content-type') ?? '').toLowerCase();
+      if (apiRes.ok && !apiType.includes('text/html')) {
+        const blob = await apiRes.blob();
+        const disposition = apiRes.headers.get('Content-Disposition') ?? '';
+        const nameMatch = disposition.match(/filename="([^"]+)"/);
+        saveBlob(blob, nameMatch?.[1] ?? fallbackName);
+        setDownloadedId(target);
+        return;
       }
-      const blob = await res.blob();
-      const disposition = res.headers.get('Content-Disposition') ?? '';
-      const nameMatch = disposition.match(/filename="([^"]+)"/);
-      const filename = nameMatch?.[1] ?? fallbackName;
 
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-      setDownloadedId(target);
+      const staticRes = await fetch(`/downloads/${encodeURIComponent(fallbackName)}`);
+      const staticType = (staticRes.headers.get('content-type') ?? '').toLowerCase();
+      if (staticRes.ok && !staticType.includes('text/html')) {
+        if (target === 'source') {
+          const blob = await staticRes.blob();
+          saveBlob(blob, fallbackName);
+        } else {
+          const rawText = await staticRes.text();
+          const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+          const patched = rawText.replace(/http:\/\/localhost:3000/g, origin);
+          saveBlob(new Blob([patched], { type: pkg?.mimeType ?? 'text/plain; charset=utf-8' }), fallbackName);
+        }
+        setDownloadedId(target);
+        return;
+      }
+
+      if (target !== 'source') {
+        const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+        const script = buildFallbackScript(target, origin);
+        saveBlob(new Blob([script], { type: pkg?.mimeType ?? 'text/plain; charset=utf-8' }), fallbackName);
+        setDownloadedId(target);
+        return;
+      }
+
+      throw new Error(`Download failed (${staticRes.status || apiRes.status})`);
     } catch (err) {
       setDownloadError(err instanceof Error ? err.message : 'Unable to download package.');
     } finally {
       setDownloadingId(null);
     }
+  };
+
+  const triggerChecksumsDownload = async () => {
+    const filename = 'CodeForge-1.0.0-SHA256SUMS.txt';
+    for (const endpoint of ['/api/download/package/checksums', `/downloads/${filename}`]) {
+      try {
+        const res = await fetch(endpoint);
+        const type = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (res.ok && !type.includes('text/html')) {
+          const blob = await res.blob();
+          saveBlob(blob, filename);
+          return;
+        }
+      } catch {
+        // try next source
+      }
+    }
+    const text = packages.map((p) => `${p.sha256}  ${p.filename}`).join('\n') + '\n';
+    saveBlob(new Blob([text], { type: 'text/plain; charset=utf-8' }), filename);
   };
 
   const handleCopySha = async () => {
@@ -659,13 +774,13 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                     </span>
                   </button>
 
-                  <a
-                    href="/api/download/package/checksums"
-                    download="CodeForge-1.0.0-SHA256SUMS.txt"
+                  <button
+                    type="button"
+                    onClick={() => void triggerChecksumsDownload()}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] hover:bg-[var(--cf-bg-elevated)] text-xs font-medium text-[var(--cf-text-primary)] transition-colors whitespace-nowrap shrink-0"
                   >
                     <span>SHA256SUMS.txt</span>
-                  </a>
+                  </button>
                 </div>
 
                 {downloadedId === activePackage.id && (
@@ -909,13 +1024,13 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
             <a href="#downloads" className="hover:text-[var(--cf-text-primary)] transition-colors">
               Downloads
             </a>
-            <a
-              href="/api/download/package/checksums"
-              download="CodeForge-1.0.0-SHA256SUMS.txt"
+            <button
+              type="button"
+              onClick={() => void triggerChecksumsDownload()}
               className="hover:text-[var(--cf-text-primary)] transition-colors"
             >
               SHA-256 Checksums
-            </a>
+            </button>
             <button
               type="button"
               onClick={onLaunchIde}

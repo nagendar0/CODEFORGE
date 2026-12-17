@@ -10,6 +10,7 @@ import {
   buildInstallerPayload,
   ensureSourceArchive,
   getDownloadManifest,
+  syncStaticDownloadFiles,
   type DownloadTargetId,
 } from './server/downloadPackages';
 import { CODEFORGE_TEMP_ROOT, ExecutionEngine } from './server/executionEngine';
@@ -43,6 +44,10 @@ export function createApp(dbPath?: string) {
         if (cppStatus.resolvedPath) {
           prewarmCppBitsPch(cppStatus.resolvedPath);
         }
+        await syncStaticDownloadFiles(
+          path.resolve(process.cwd(), 'public', 'downloads'),
+          `http://localhost:${PORT}`,
+        );
       } catch {
         // non-fatal warm-up error
       }

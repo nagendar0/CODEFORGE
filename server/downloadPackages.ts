@@ -38,8 +38,8 @@ function sanitizeOrigin(rawOrigin: string): string {
   return 'http://localhost:3000';
 }
 
-function buildWindowsScript(origin: string): string {
-  const sourceUrl = `${sanitizeOrigin(origin)}/api/download/package/source`;
+function buildWindowsScript(origin: string, sourcePath = '/api/download/package/source'): string {
+  const sourceUrl = `${sanitizeOrigin(origin)}${sourcePath}`;
   return `# CodeForge Desktop v${APP_VERSION} — Windows Installer & Builder
 # Offline-first Multi-Language IDE (Tauri 2 + Monaco + Local Compilers)
 $ErrorActionPreference = "Stop"
@@ -88,8 +88,8 @@ try {
 `;
 }
 
-function buildMacosScript(origin: string): string {
-  const sourceUrl = `${sanitizeOrigin(origin)}/api/download/package/source`;
+function buildMacosScript(origin: string, sourcePath = '/api/download/package/source'): string {
+  const sourceUrl = `${sanitizeOrigin(origin)}${sourcePath}`;
   return `#!/usr/bin/env bash
 # CodeForge Desktop v${APP_VERSION} — macOS Setup & .dmg/.app Builder
 set -euo pipefail
@@ -137,8 +137,8 @@ echo "  $INSTALL_DIR/src-tauri/target/release/bundle"
 `;
 }
 
-function buildLinuxScript(origin: string): string {
-  const sourceUrl = `${sanitizeOrigin(origin)}/api/download/package/source`;
+function buildLinuxScript(origin: string, sourcePath = '/api/download/package/source'): string {
+  const sourceUrl = `${sanitizeOrigin(origin)}${sourcePath}`;
   return `#!/usr/bin/env bash
 # CodeForge Desktop v${APP_VERSION} — Linux Setup & .AppImage/.deb Builder
 set -euo pipefail
@@ -223,6 +223,8 @@ export async function ensureSourceArchive(): Promise<{
       '--exclude=node_modules',
       '--exclude=dist',
       '--exclude=.git',
+      '--exclude=public/downloads',
+      '--exclude=public/assets/aistudio',
       '-czf',
       tmpPath,
       ...candidates,
@@ -260,13 +262,14 @@ export async function ensureSourceArchive(): Promise<{
 export function buildInstallerPayload(
   target: Exclude<DownloadTargetId, 'source'>,
   origin: string,
+  sourcePath = '/api/download/package/source',
 ): { filename: string; mimeType: string; content: Buffer; sha256: string } {
   const script =
     target === 'win'
-      ? buildWindowsScript(origin)
+      ? buildWindowsScript(origin, sourcePath)
       : target === 'macos'
-        ? buildMacosScript(origin)
-        : buildLinuxScript(origin);
+        ? buildMacosScript(origin, sourcePath)
+        : buildLinuxScript(origin, sourcePath);
   const filename =
     target === 'win'
       ? `CodeForge-Setup-${APP_VERSION}-Windows.ps1`
@@ -280,10 +283,13 @@ export function buildInstallerPayload(
   return { filename, mimeType, content, sha256 };
 }
 
-export async function getDownloadManifest(origin: string): Promise<DownloadPackageDescriptor[]> {
-  const win = buildInstallerPayload('win', origin);
-  const macos = buildInstallerPayload('macos', origin);
-  const linux = buildInstallerPayload('linux', origin);
+export async function getDownloadManifest(
+  origin: string,
+  sourcePath = '/api/download/package/source',
+): Promise<DownloadPackageDescriptor[]> {
+  const win = buildInstallerPayload('win', origin, sourcePath);
+  const macos = buildInstallerPayload('macos', origin, sourcePath);
+  const linux = buildInstallerPayload('linux', origin, sourcePath);
   const source = await ensureSourceArchive();
 
   return [
@@ -348,4 +354,26 @@ export async function getDownloadManifest(origin: string): Promise<DownloadPacka
       ],
     },
   ];
+}
+
+export async function syncStaticDownloadFiles(
+  outDir: string,
+  origin: string,
+): Promise<DownloadPackageDescriptor[]> {
+  const staticSourcePath = `/downloads/${SOURCE_ARCHIVE_NAME}`;
+  const packages = await getDownloadManifest(origin, staticSourcePath);
+  const source = await ensureSourceArchive();
+
+  fs.mkdirSync(outDir, { recursive: true });
+  for (const target of ['win', 'macos', 'linux'] as const) {
+    const payload = buildInstallerPayload(target, origin, staticSourcePath);
+    fs.writeFileSync(path.join(outDir, payload.filename), payload.content);
+  }
+  fs.copyFileSync(source.filePath, path.join(outDir, SOURCE_ARCHIVE_NAME));
+
+  const checksumsText = packages.map((p) => `${p.sha256}  ${p.filename}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(outDir, `CodeForge-${APP_VERSION}-SHA256SUMS.txt`), checksumsText, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify({ packages }, null, 2), 'utf8');
+
+  return packages;
 }

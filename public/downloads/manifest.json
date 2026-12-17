@@ -1,0 +1,64 @@
+{
+  "packages": [
+    {
+      "id": "win",
+      "osLabel": "Windows 10 / 11 (x64)",
+      "filename": "CodeForge-Setup-1.0.0-Windows.ps1",
+      "mimeType": "text/plain; charset=utf-8",
+      "version": "1.0.0",
+      "formats": "PowerShell Setup · Builds NSIS (.exe) & MSI",
+      "requirements": "Windows 10/11 64-bit · Node 20+ & Rust (auto-installed via winget)",
+      "sizeBytes": 1875,
+      "sha256": "f66300c296ab9fe99782527c95f4f03edc707ac171b0cd682c1eeb0f6666d652",
+      "launchSteps": [
+        "Right-click the downloaded .ps1 file and select \"Run with PowerShell\".",
+        "The script verifies Node.js + Rust, pulls the offline bundle, and builds the native .exe/.msi."
+      ]
+    },
+    {
+      "id": "macos",
+      "osLabel": "macOS 10.15+ (Apple Silicon & Intel)",
+      "filename": "CodeForge-Setup-1.0.0-macOS.command",
+      "mimeType": "application/x-sh; charset=utf-8",
+      "version": "1.0.0",
+      "formats": "macOS Command Installer · Builds .app & .dmg",
+      "requirements": "macOS 10.15+ · Xcode CLT, Homebrew/Node 20+ & Rustup",
+      "sizeBytes": 1302,
+      "sha256": "69f8cfa20dfc804cc28affe0e0843ada5fa122d273ff64c0884e3c84a7f42f66",
+      "launchSteps": [
+        "Run chmod +x CodeForge-Setup-1.0.0-macOS.command in Terminal.",
+        "Execute ./CodeForge-Setup-1.0.0-macOS.command to compile and package CodeForge.app."
+      ]
+    },
+    {
+      "id": "linux",
+      "osLabel": "Linux (Ubuntu, Debian, Fedora x64)",
+      "filename": "CodeForge-Setup-1.0.0-Linux.sh",
+      "mimeType": "application/x-sh; charset=utf-8",
+      "version": "1.0.0",
+      "formats": "Shell Setup · Builds AppImage & .deb",
+      "requirements": "x86_64 Linux · WebKitGTK 4.1, Node 20+ & Cargo",
+      "sizeBytes": 1469,
+      "sha256": "b50368d665870b3ffc7cdf9b318c1fb8deaa2f2fc7abe3711d4dd45f37ef68a8",
+      "launchSteps": [
+        "Run chmod +x CodeForge-Setup-1.0.0-Linux.sh in your terminal.",
+        "Execute ./CodeForge-Setup-1.0.0-Linux.sh to build the AppImage and .deb packages."
+      ]
+    },
+    {
+      "id": "source",
+      "osLabel": "Portable Complete Archive",
+      "filename": "CodeForge-1.0.0-source.tar.gz",
+      "mimeType": "application/gzip",
+      "version": "1.0.0",
+      "formats": "Complete Source Tarball (.tar.gz) · Web + Tauri 2 Desktop",
+      "requirements": "Any OS · Run npm install && npm start or npm run tauri:build",
+      "sizeBytes": 2207871,
+      "sha256": "a4103971701a16cc4bd7977171b6b851e79b76038ed6ad8f5caffcf7358fa8c0",
+      "launchSteps": [
+        "Extract with tar -xzf CodeForge-1.0.0-source.tar.gz into a new folder.",
+        "Run npm install && npm start for the local IDE or npm run tauri:build for desktop binaries."
+      ]
+    }
+  ]
+}
