@@ -1,0 +1,353 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import { CodeForgeDatabase } from './server/db';
+import { prewarmCppBitsPch } from './server/cppPchCache';
+import { DebugEngine } from './server/debugEngine';
+import { CODEFORGE_TEMP_ROOT, ExecutionEngine } from './server/executionEngine';
+import { RuntimeDetector } from './server/runtimeDetector';
+import { RuntimeInstaller } from './server/runtimeInstaller';
+import { checkForAppUpdates } from './server/updateChecker';
+import { LANGUAGE_MAP } from './src/data/languages';
+import type { AppSettings, ExecutionRequest, SnippetBackupPayload } from './src/types/ide';
+
+const PORT = 3000;
+
+export function createApp(dbPath?: string) {
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+
+  const db = new CodeForgeDatabase(dbPath);
+  const detector = new RuntimeDetector();
+  const engine = new ExecutionEngine(detector);
+  const debugEngine = new DebugEngine(detector);
+  const installer = new RuntimeInstaller(detector);
+
+  // Warm C++ & Python detection and GCC precompiled headers in background on server boot
+  if (dbPath !== ':memory:' && process.env.NODE_ENV !== 'test') {
+    void (async () => {
+      try {
+        const settings = db.getSettings();
+        const [cppStatus] = await Promise.all([
+          detector.detectLanguage(LANGUAGE_MAP.cpp, settings.customPaths, false),
+          detector.detectLanguage(LANGUAGE_MAP.python, settings.customPaths, false),
+        ]);
+        if (cppStatus.resolvedPath) {
+          prewarmCppBitsPch(cppStatus.resolvedPath);
+        }
+      } catch {
+        // non-fatal warm-up error
+      }
+    })();
+  }
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, mode: 'local-node', platform: process.platform });
+  });
+
+  app.get('/api/runtimes', async (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const settings = db.getSettings();
+      const runtimes = await detector.detectAll(settings.customPaths, refresh);
+      res.json({ runtimes });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to detect runtimes' });
+    }
+  });
+
+  app.post('/api/runtimes/install', async (req, res) => {
+    try {
+      const body = req.body as { languageId?: unknown };
+      if (!body || typeof body.languageId !== 'string' || !LANGUAGE_MAP[body.languageId]) {
+        res.status(400).json({ error: 'Valid languageId is required' });
+        return;
+      }
+      const settings = db.getSettings();
+      const installResult = await installer.install(body.languageId, settings.customPaths);
+      res.json({ installResult });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to install runtime',
+      });
+    }
+  });
+
+  app.post('/api/execute', async (req, res) => {
+    try {
+      const body = req.body as Partial<ExecutionRequest>;
+      if (!body || typeof body.languageId !== 'string' || typeof body.code !== 'string') {
+        res.status(400).json({ error: 'languageId and code are required strings' });
+        return;
+      }
+      const settings = db.getSettings();
+      const execReq: ExecutionRequest = {
+        jobId: typeof body.jobId === 'string' && body.jobId ? body.jobId : `${Date.now()}`,
+        languageId: body.languageId,
+        code: body.code,
+        stdin: typeof body.stdin === 'string' ? body.stdin : '',
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : settings.defaultTimeoutMs,
+        customCompilerPath: typeof body.customCompilerPath === 'string' ? body.customCompilerPath : undefined,
+      };
+      db.recordRecentLanguage(execReq.languageId);
+      const result = await engine.execute(execReq, settings.customPaths);
+      res.json({ result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Execution failure' });
+    }
+  });
+
+  app.post('/api/debug', async (req, res) => {
+    try {
+      const body = req.body as Partial<ExecutionRequest>;
+      if (!body || typeof body.languageId !== 'string' || typeof body.code !== 'string') {
+        res.status(400).json({ error: 'languageId and code are required strings' });
+        return;
+      }
+      const settings = db.getSettings();
+      const execReq: ExecutionRequest = {
+        jobId: typeof body.jobId === 'string' && body.jobId ? body.jobId : `dbg-${Date.now()}`,
+        languageId: body.languageId,
+        code: body.code,
+        stdin: typeof body.stdin === 'string' ? body.stdin : '',
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : settings.defaultTimeoutMs,
+        customCompilerPath: typeof body.customCompilerPath === 'string' ? body.customCompilerPath : undefined,
+      };
+      db.recordRecentLanguage(execReq.languageId);
+      const trace = await debugEngine.trace(execReq, settings.customPaths);
+      res.json({ trace });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Debug failure' });
+    }
+  });
+
+  app.post('/api/execute/:jobId/stop', (req, res) => {
+    const killed = engine.terminateJob(req.params.jobId);
+    res.json({ stopped: killed });
+  });
+
+  app.get('/api/recent-languages', (_req, res) => {
+    res.json({ recentLanguages: db.getRecentLanguages() });
+  });
+
+  app.post('/api/recent-languages', (req, res) => {
+    const { languageId } = req.body as { languageId?: string };
+    if (!languageId || typeof languageId !== 'string') {
+      res.status(400).json({ error: 'languageId is required' });
+      return;
+    }
+    res.json({ recentLanguages: db.recordRecentLanguage(languageId) });
+  });
+
+  // Folders
+  app.get('/api/folders', (_req, res) => {
+    res.json({ folders: db.listFolders() });
+  });
+
+  app.post('/api/folders', (req, res) => {
+    try {
+      const { name } = req.body as { name?: string };
+      if (!name || typeof name !== 'string') {
+        res.status(400).json({ error: 'Folder name is required' });
+        return;
+      }
+      const folder = db.createFolder(name);
+      res.status(201).json({ folder });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create folder' });
+    }
+  });
+
+  app.delete('/api/folders/:id', (req, res) => {
+    db.deleteFolder(req.params.id);
+    res.json({ deleted: true });
+  });
+
+  // Snippets
+  app.get('/api/snippets', (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const languageId = typeof req.query.languageId === 'string' ? req.query.languageId : undefined;
+    const folderIdParam = typeof req.query.folderId === 'string' ? req.query.folderId : undefined;
+    const folderId =
+      folderIdParam === 'unfiled'
+        ? null
+        : folderIdParam && folderIdParam !== 'all'
+          ? folderIdParam
+          : undefined;
+    const tag = typeof req.query.tag === 'string' ? req.query.tag : undefined;
+    res.json({ snippets: db.listSnippets({ query, languageId, folderId, tag }) });
+  });
+
+  app.post('/api/snippets', (req, res) => {
+    const body = req.body as {
+      title?: string;
+      languageId?: string;
+      code?: string;
+      stdin?: string;
+      description?: string;
+      tags?: string[];
+      folderId?: string | null;
+    };
+    if (!body || typeof body.languageId !== 'string' || typeof body.code !== 'string') {
+      res.status(400).json({ error: 'languageId and code are required' });
+      return;
+    }
+    const snippet = db.createSnippet({
+      title: body.title ?? 'Untitled Snippet',
+      languageId: body.languageId,
+      code: body.code,
+      stdin: body.stdin,
+      description: body.description,
+      tags: body.tags,
+      folderId: body.folderId ?? null,
+    });
+    res.status(201).json({ snippet });
+  });
+
+  app.put('/api/snippets/:id', (req, res) => {
+    const updated = db.updateSnippet(req.params.id, req.body);
+    if (!updated) {
+      res.status(404).json({ error: 'Snippet not found' });
+      return;
+    }
+    res.json({ snippet: updated });
+  });
+
+  app.post('/api/snippets/:id/open', (req, res) => {
+    const updated = db.markSnippetOpened(req.params.id);
+    if (!updated) {
+      res.status(404).json({ error: 'Snippet not found' });
+      return;
+    }
+    res.json({ snippet: updated });
+  });
+
+  app.post('/api/snippets/:id/duplicate', (req, res) => {
+    const duplicated = db.duplicateSnippet(req.params.id);
+    if (!duplicated) {
+      res.status(404).json({ error: 'Snippet not found' });
+      return;
+    }
+    res.status(201).json({ snippet: duplicated });
+  });
+
+  app.delete('/api/snippets/:id', (req, res) => {
+    const deleted = db.deleteSnippet(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Snippet not found' });
+      return;
+    }
+    res.json({ deleted: true });
+  });
+
+  // Backup & Restore
+  app.get('/api/backup', (_req, res) => {
+    res.json({ backup: db.exportBackup() });
+  });
+
+  app.post('/api/backup/restore', (req, res) => {
+    try {
+      const payload = (req.body as { backup?: SnippetBackupPayload }).backup ?? (req.body as SnippetBackupPayload);
+      const summary = db.restoreBackup(payload);
+      res.json(summary);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid backup payload' });
+    }
+  });
+
+  // Settings
+  app.get('/api/settings', (_req, res) => {
+    res.json({ settings: db.getSettings() });
+  });
+
+  app.put('/api/settings', (req, res) => {
+    const patch = req.body as Partial<AppSettings>;
+    const updated = db.updateSettings(patch);
+    detector.clearCache();
+    res.json({ settings: updated });
+  });
+
+  app.post('/api/settings/reset', (_req, res) => {
+    const settings = db.resetSettings();
+    detector.clearCache();
+    res.json({ settings });
+  });
+
+  // System storage & temp cleanup
+  app.get('/api/system/info', (_req, res) => {
+    const stats = engine.getTempStats();
+    res.json({
+      info: {
+        databasePath: db.dbPath,
+        tempDirectory: CODEFORGE_TEMP_ROOT,
+        tempEntryCount: stats.entryCount,
+        tempSizeBytes: stats.totalBytes,
+        platform: process.platform,
+        arch: os.arch(),
+        backendKind: 'local-node',
+      },
+    });
+  });
+
+  app.post('/api/system/cleanup-temp', (_req, res) => {
+    const cleaned = engine.cleanupAllTemp();
+    res.json(cleaned);
+  });
+
+  // App updates & version check
+  app.get('/api/updates/check', async (_req, res) => {
+    const settings = db.getSettings();
+    const updateInfo = await checkForAppUpdates({
+      feedUrl: settings.updateFeedUrl,
+    });
+    res.json({ updateInfo });
+  });
+
+  app.post('/api/updates/check', async (req, res) => {
+    const body = (req.body ?? {}) as { feedUrl?: unknown };
+    const settings = db.getSettings();
+    const overrideUrl = typeof body.feedUrl === 'string' ? body.feedUrl : settings.updateFeedUrl;
+    const updateInfo = await checkForAppUpdates({
+      feedUrl: overrideUrl,
+    });
+    res.json({ updateInfo });
+  });
+
+  return { app, db, detector, engine };
+}
+
+async function startServer() {
+  const { app } = createApp();
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(process.cwd(), 'dist'));
+
+  if (isProd) {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`CodeForge local IDE server listening on http://localhost:${PORT}`);
+  });
+}
+
+const isDirectRun =
+  process.argv[1] &&
+  (process.argv[1].endsWith('server.ts') || process.argv[1].endsWith('server.js'));
+
+if (isDirectRun) {
+  startServer().catch((err) => {
+    console.error('Failed to start CodeForge server:', err);
+    process.exit(1);
+  });
+}

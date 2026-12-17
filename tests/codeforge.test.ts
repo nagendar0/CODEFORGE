@@ -1,0 +1,458 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { LANGUAGES, LANGUAGE_MAP, searchLanguages } from '../src/data/languages';
+import { CodeForgeDatabase } from '../server/db';
+import { DebugEngine } from '../server/debugEngine';
+import { ExecutionEngine } from '../server/executionEngine';
+import { RuntimeDetector } from '../server/runtimeDetector';
+import { RuntimeInstaller } from '../server/runtimeInstaller';
+
+describe('Language Registry & Search', () => {
+  it('registers all 13 Systems & General languages with required adapter fields', () => {
+    expect(LANGUAGES.length).toBe(13);
+    for (const lang of LANGUAGES) {
+      expect(['systems', 'general']).toContain(lang.category);
+      expect(lang.id).toBeTruthy();
+      expect(lang.name).toBeTruthy();
+      expect(lang.extension.startsWith('.')).toBe(true);
+      expect(lang.monacoLanguage).toBeTruthy();
+      expect(lang.starterCode.length).toBeGreaterThan(0);
+    }
+    expect(LANGUAGE_MAP.javascript).toBeUndefined();
+    expect(LANGUAGE_MAP.sql).toBeUndefined();
+  });
+
+  it('searches languages by query and category', () => {
+    const cppMatches = searchLanguages('cpp');
+    expect(cppMatches.some((l) => l.id === 'cpp')).toBe(true);
+
+    const systems = searchLanguages('', 'systems');
+    expect(systems.map((l) => l.id)).toEqual(
+      expect.arrayContaining(['c', 'cpp', 'rust', 'go', 'zig']),
+    );
+
+    const general = searchLanguages('', 'general');
+    expect(general.map((l) => l.id)).toEqual(
+      expect.arrayContaining(['python', 'java', 'csharp', 'php', 'ruby', 'kotlin', 'swift', 'dart']),
+    );
+  });
+});
+
+describe('Runtime Detection', () => {
+  it('detects installed runtimes and reports missing ones accurately', async () => {
+    const detector = new RuntimeDetector();
+    const statuses = await detector.detectAll({}, true);
+    expect(statuses.length).toBe(LANGUAGES.length);
+
+    const byId = Object.fromEntries(statuses.map((s) => [s.languageId, s]));
+    expect(byId.python.status).toBe('ready');
+    expect(byId.c.status).toBe('ready');
+    expect(byId.cpp.status).toBe('ready');
+  });
+
+  it('flags invalid custom executable path as detection_failed', async () => {
+    const detector = new RuntimeDetector();
+    const status = await detector.detectLanguage(
+      LANGUAGE_MAP.python,
+      { python: '/nonexistent/path/to/python999' },
+      true,
+    );
+    expect(status.status).toBe('detection_failed');
+  });
+
+  it('validates RuntimeInstaller allowlist and reports already-installed runtimes cleanly', async () => {
+    const detector = new RuntimeDetector();
+    const installer = new RuntimeInstaller(detector);
+
+    await expect(installer.install('nonexistent_lang')).rejects.toThrow(/Unsupported language/);
+
+    const pyInstall = await installer.install('python');
+    expect(pyInstall.success).toBe(true);
+    expect(pyInstall.alreadyInstalled).toBe(true);
+    expect(pyInstall.runtime.status).toBe('ready');
+  });
+});
+
+describe('Local Execution Engine', () => {
+  const detector = new RuntimeDetector();
+  const engine = new ExecutionEngine(detector);
+
+  it('compiles and executes C code with custom stdin', async () => {
+    const res = await engine.execute({
+      jobId: 'test-c',
+      languageId: 'c',
+      code: `#include <stdio.h>
+int main(void) {
+  int a, b;
+  if (scanf("%d %d", &a, &b) == 2) printf("SUM=%d\\n", a + b);
+  return 0;
+}`,
+      stdin: '17 25\n',
+    });
+    expect(res.status).toBe('succeeded');
+    expect(res.stdout.trim()).toBe('SUM=42');
+    expect(res.exitCode).toBe(0);
+  });
+
+  it('compiles and executes C++ code with custom stdin', async () => {
+    const res = await engine.execute({
+      jobId: 'test-cpp',
+      languageId: 'cpp',
+      code: `#include <iostream>
+#include <string>
+int main() {
+  std::string s;
+  std::getline(std::cin, s);
+  std::cout << "CPP:" << s << "\\n";
+  return 0;
+}`,
+      stdin: 'OfflineEngine\n',
+    });
+    expect(res.status).toBe('succeeded');
+    expect(res.stdout.trim()).toBe('CPP:OfflineEngine');
+  });
+
+  it('executes Python code with stdin', async () => {
+    const res = await engine.execute({
+      jobId: 'test-py',
+      languageId: 'python',
+      code: 'import sys\ndata = sys.stdin.read().strip()\nprint(f"PY:{data.upper()}")',
+      stdin: 'codeforge',
+    });
+    expect(res.status).toBe('succeeded');
+    expect(res.stdout.trim()).toBe('PY:CODEFORGE');
+  });
+
+  it('captures C compilation failures separately', async () => {
+    const res = await engine.execute({
+      jobId: 'test-compile-fail',
+      languageId: 'c',
+      code: 'int main(void) { undeclared_symbol = 5; return 0; }',
+      stdin: '',
+    });
+    expect(res.status).toBe('compile_error');
+    expect(res.phase).toBe('compile');
+    expect(res.compileOutput.length).toBeGreaterThan(0);
+  });
+
+  it('captures runtime errors and non-zero exit codes', async () => {
+    const res = await engine.execute({
+      jobId: 'test-runtime-fail',
+      languageId: 'python',
+      code: 'raise ValueError("boom")',
+      stdin: '',
+    });
+    expect(res.status).toBe('runtime_error');
+    expect(res.exitCode).not.toBe(0);
+    expect(res.stderr).toContain('ValueError: boom');
+  });
+
+  it('enforces execution timeout on infinite loops', async () => {
+    const res = await engine.execute({
+      jobId: 'test-timeout',
+      languageId: 'python',
+      code: 'while True: pass',
+      stdin: '',
+      timeoutMs: 1000,
+    });
+    expect(res.status).toBe('timed_out');
+  }, 10000);
+
+  it('terminates an active execution job when stopped by user', async () => {
+    const jobId = 'test-stop-job';
+    const promise = engine.execute({
+      jobId,
+      languageId: 'python',
+      code: 'import time\ntime.sleep(30)',
+      stdin: '',
+      timeoutMs: 10000,
+    });
+
+    await new Promise((r) => setTimeout(r, 250));
+    const stopped = engine.terminateJob(jobId);
+    expect(stopped).toBe(true);
+
+    const res = await promise;
+    expect(res.status).toBe('terminated');
+  }, 10000);
+
+  it('honestly reports missing Java runtime when javac/java are not installed', async () => {
+    const statuses = await detector.detectAll({}, false);
+    const javaStatus = statuses.find((s) => s.languageId === 'java');
+    if (javaStatus?.status === 'not_installed') {
+      const res = await engine.execute({
+        jobId: 'test-java-missing',
+        languageId: 'java',
+        code: 'public class Main { public static void main(String[] a) {} }',
+        stdin: '',
+      });
+      expect(res.status).toBe('runtime_error');
+      expect(res.errorMessage).toContain('Missing');
+    }
+  });
+});
+
+describe('Step-by-Step Debug Engine', () => {
+  const detector = new RuntimeDetector();
+  const debugEngine = new DebugEngine(detector);
+
+  it('traces Python execution step-by-step with variable observer and incremental stdout', async () => {
+    const trace = await debugEngine.trace({
+      jobId: 'dbg-py-1',
+      languageId: 'python',
+      code: [
+        'total = 0',
+        'for i in range(1, 4):',
+        '    total += i',
+        '    print(f"step={total}")',
+      ].join('\n'),
+      stdin: '',
+    });
+
+    expect(trace.status).toBe('succeeded');
+    expect(trace.steps.length).toBeGreaterThan(5);
+    expect(trace.stdout).toContain('step=1');
+    expect(trace.stdout).toContain('step=6');
+
+    const firstStep = trace.steps[0];
+    const lastStep = trace.steps[trace.steps.length - 1];
+    expect(firstStep.stdout).toBe('');
+    expect(lastStep.stdout).toContain('step=6');
+    expect(lastStep.locals.some((v) => v.name === 'total' && v.value === '6')).toBe(true);
+  });
+
+  it('traces C++ execution step-by-step with variable observer and incremental cout output', async () => {
+    const trace = await debugEngine.trace({
+      jobId: 'dbg-cpp-1',
+      languageId: 'cpp',
+      code: `#include<bits/stdc++.h>
+using namespace std;
+
+int main() {
+  int a = 3;
+  int b = 4;
+  int sum = a + b;
+  cout << "SUM=" << sum << "\\n";
+  return 0;
+}`,
+      stdin: '',
+    });
+
+    expect(trace.status).toBe('succeeded');
+    expect(trace.steps.length).toBeGreaterThanOrEqual(4);
+    expect(trace.stdout.trim()).toBe('SUM=7');
+
+    const beforeCout = trace.steps.find((s) => s.line === 8);
+    expect(beforeCout).toBeDefined();
+    expect(beforeCout!.locals.some((v) => v.name === 'sum' && v.value === '7')).toBe(true);
+    expect(beforeCout!.stdout).toBe('');
+
+    const lastStep = trace.steps[trace.steps.length - 1];
+    expect(lastStep.stdout.trim()).toBe('SUM=7');
+  });
+
+  it('traces C execution step-by-step and reports compile errors accurately', async () => {
+    const bad = await debugEngine.trace({
+      jobId: 'dbg-c-err',
+      languageId: 'c',
+      code: 'int main(void) { missing_var = 1; return 0; }',
+      stdin: '',
+    });
+    expect(bad.status).toBe('compile_error');
+    expect(bad.compileOutput.length).toBeGreaterThan(0);
+
+    const ok = await debugEngine.trace({
+      jobId: 'dbg-c-ok',
+      languageId: 'c',
+      code: `#include <stdio.h>
+int main(void) {
+  int x = 10;
+  printf("C=%d\\n", x * 2);
+  return 0;
+}`,
+      stdin: '',
+    });
+    expect(ok.status).toBe('succeeded');
+    expect(ok.steps.length).toBeGreaterThanOrEqual(2);
+    expect(ok.stdout.trim()).toBe('C=20');
+  });
+
+  it('reuses cached binaries cleanly for repeat C++ Run and Debug with updated stdin', async () => {
+    const detector2 = new RuntimeDetector();
+    const exec2 = new ExecutionEngine(detector2);
+    const dbg2 = new DebugEngine(detector2);
+    const cppStdinCode = `#include<bits/stdc++.h>
+using namespace std;
+
+int main() {
+  int x = 0;
+  cin >> x;
+  cout << "VAL=" << (x * 10) << "\\n";
+  return 0;
+}`;
+
+    const run1 = await exec2.execute({
+      jobId: 'cache-run-1',
+      languageId: 'cpp',
+      code: cppStdinCode,
+      stdin: '3\n',
+    });
+    expect(run1.status).toBe('succeeded');
+    expect(run1.stdout.trim()).toBe('VAL=30');
+
+    const run2 = await exec2.execute({
+      jobId: 'cache-run-2',
+      languageId: 'cpp',
+      code: cppStdinCode,
+      stdin: '9\n',
+    });
+    expect(run2.status).toBe('succeeded');
+    expect(run2.compileDurationMs).toBe(0);
+    expect(run2.stdout.trim()).toBe('VAL=90');
+
+    const dbg1 = await dbg2.trace({
+      jobId: 'cache-dbg-1',
+      languageId: 'cpp',
+      code: cppStdinCode,
+      stdin: '4\n',
+    });
+    expect(dbg1.status).toBe('succeeded');
+    expect(dbg1.stdout.trim()).toBe('VAL=40');
+
+    const dbg2Run = await dbg2.trace({
+      jobId: 'cache-dbg-2',
+      languageId: 'cpp',
+      code: cppStdinCode,
+      stdin: '7\n',
+    });
+    expect(dbg2Run.status).toBe('succeeded');
+    expect(dbg2Run.stdout.trim()).toBe('VAL=70');
+    expect(dbg2Run.durationMs).toBeLessThan(500);
+  });
+});
+
+describe('SQLite Snippet Persistence', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeforge-db-test-'));
+  const dbPath = path.join(tempDir, 'test.db');
+
+  afterAll(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  beforeAll(() => {
+    if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+  });
+
+  it('creates, searches, updates, duplicates, deletes, and persists across restart', () => {
+    const db1 = new CodeForgeDatabase(dbPath);
+    const folder = db1.createFolder('Algorithms');
+    const s1 = db1.createSnippet({
+      title: 'QuickSort in C++',
+      languageId: 'cpp',
+      code: 'int main() { return 0; }',
+      stdin: '5 4 3',
+      description: 'Partition sort',
+      tags: ['sorting', 'cpp'],
+      folderId: folder.id,
+    });
+    expect(s1.title).toBe('QuickSort in C++');
+
+    const byTag = db1.listSnippets({ query: 'sorting' });
+    expect(byTag.length).toBe(1);
+
+    const updated = db1.updateSnippet(s1.id, { title: 'QuickSort Optimized' });
+    expect(updated?.title).toBe('QuickSort Optimized');
+
+    const copy = db1.duplicateSnippet(s1.id);
+    expect(copy?.title).toBe('QuickSort Optimized (Copy)');
+    db1.close();
+
+    // Simulate application restart by opening a fresh DatabaseSync handle
+    const db2 = new CodeForgeDatabase(dbPath);
+    const persisted = db2.listSnippets();
+    expect(persisted.length).toBe(2);
+    expect(persisted.some((s) => s.title === 'QuickSort Optimized')).toBe(true);
+
+    expect(db2.deleteSnippet(copy!.id)).toBe(true);
+    expect(db2.listSnippets().length).toBe(1);
+
+    const savedSettings = db2.updateSettings({
+      fontSize: 16,
+      fontFamily: 'fira-code',
+      fontLigatures: true,
+    });
+    expect(savedSettings.fontSize).toBe(16);
+    expect(savedSettings.fontFamily).toBe('fira-code');
+    expect(savedSettings.fontLigatures).toBe(true);
+    db2.close();
+  });
+});
+
+describe('Editor Font & Ligature Settings', () => {
+  it('resolves all 9 font options and switches to ligature-capable stack when enabled', async () => {
+    const { EDITOR_FONT_OPTIONS, findFontOption, resolveEditorFontStack } = await import(
+      '../src/utils/editorFonts'
+    );
+    expect(EDITOR_FONT_OPTIONS.map((f) => f.label)).toEqual([
+      'Default',
+      'Fira Code',
+      'JetBrains Mono',
+      'Cascadia Code',
+      'Source Code Pro',
+      'Roboto Mono',
+      'Consolas',
+      'Monaco',
+      'Ubuntu Mono',
+    ]);
+    expect(findFontOption('default').label).toBe('Default');
+    expect(resolveEditorFontStack('default', true)).toContain('Fira Code');
+    expect(resolveEditorFontStack('jetbrains-mono', true)).toContain('JetBrains Mono');
+    expect(resolveEditorFontStack('consolas', false)).toBe('Consolas, monospace');
+  });
+});
+
+describe('App Update Checker', () => {
+  it('compares semantic versions and detects up-to-date vs available updates', async () => {
+    const {
+      compareSemver,
+      parseUpdateManifest,
+      checkForAppUpdates,
+      validateSafeHttpsUrl,
+    } = await import('../server/updateChecker');
+
+    expect(compareSemver('1.1.0', '1.0.0')).toBeGreaterThan(0);
+    expect(compareSemver('v1.0.1', '1.0.0')).toBeGreaterThan(0);
+    expect(compareSemver('1.0.0', '1.0.0')).toBe(0);
+    expect(compareSemver('1.0.0', '1.0.0-beta.1')).toBeGreaterThan(0);
+
+    const parsedGh = parseUpdateManifest({
+      tag_name: 'v1.4.2',
+      body: 'Faster debugging and timer bar',
+      html_url: 'https://github.com/example/codeforge/releases/tag/v1.4.2',
+      published_at: '2026-12-16T00:00:00Z',
+    });
+    expect(parsedGh.version).toBe('1.4.2');
+    expect(parsedGh.downloadUrl).toBe('https://github.com/example/codeforge/releases/tag/v1.4.2');
+
+    // Rejects unsafe URLs (non-HTTPS, loopback, metadata, private IPs)
+    await expect(validateSafeHttpsUrl('http://example.com/version.json')).rejects.toThrow(/https/i);
+    await expect(validateSafeHttpsUrl('https://localhost/version.json')).rejects.toThrow();
+    await expect(validateSafeHttpsUrl('https://127.0.0.1/version.json')).rejects.toThrow();
+    await expect(validateSafeHttpsUrl('https://169.254.169.254/latest/meta-data')).rejects.toThrow();
+    await expect(validateSafeHttpsUrl('https://10.0.0.5/version.json')).rejects.toThrow();
+
+    // When installed matches manifest (1.0.0), reports using latest version
+    const latestRes = await checkForAppUpdates({ currentVersionOverride: '1.0.0' });
+    expect(latestRes.status).toBe('up_to_date');
+    expect(latestRes.message).toContain('latest version');
+
+    // When installed is older (0.9.0) than manifest (1.0.0), reports new version available
+    const updateRes = await checkForAppUpdates({ currentVersionOverride: '0.9.0' });
+    expect(updateRes.status).toBe('update_available');
+    expect(updateRes.latestVersion).toBe('1.0.0');
+    expect(updateRes.message).toContain('New version available');
+  });
+});
+

@@ -1,0 +1,552 @@
+import { useEffect, useRef, type ReactNode } from 'react';
+import Editor, { type OnMount } from '@monaco-editor/react';
+import type * as monacoType from 'monaco-editor';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Gauge,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Save,
+  SkipBack,
+  SkipForward,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { LANGUAGE_MAP } from '../../data/languages';
+import type {
+  AppSettings,
+  DebugTraceResult,
+  EditorTab,
+  LanguageDefinition,
+} from '../../types/ide';
+import { resolveEditorFontStack } from '../../utils/editorFonts';
+import { ensureMonacoOfflineConfigured } from '../../utils/monacoSetup';
+import { ErrorBoundary } from '../ErrorBoundary';
+
+ensureMonacoOfflineConfigured();
+
+interface CodeEditorPaneProps {
+  language: LanguageDefinition;
+  code: string;
+  tabs: EditorTab[];
+  activeTabId: string;
+  snippetTitlesById: Record<string, string>;
+  isFullscreen: boolean;
+  settings: AppSettings;
+  languageSelector: ReactNode;
+  bottomToolbar: ReactNode;
+  debugTrace?: DebugTraceResult | null;
+  debugStepIndex?: number;
+  isDebugPlaying?: boolean;
+  debugSpeedMs?: number;
+  onSelectTab: (tabId: string) => void;
+  onAddTab: () => void;
+  onCloseTab: (tabId: string) => void;
+  onChange: (value: string) => void;
+  onSave: () => void;
+  onReset: () => void;
+  onToggleFullscreen: () => void;
+  onCursorChange: (line: number, column: number) => void;
+  onRunShortcut: () => void;
+  onStepFirst?: () => void;
+  onStepBackward?: () => void;
+  onStepForward?: () => void;
+  onStepLast?: () => void;
+  onToggleDebugPlay?: () => void;
+  onChangeDebugSpeed?: (ms: number) => void;
+  onSelectDebugStep?: (stepIndex: number) => void;
+  onExitDebug?: () => void;
+}
+
+const DEBUG_SPEED_PRESETS = [
+  { label: '0.5x', ms: 900 },
+  { label: '1x', ms: 450 },
+  { label: '2x', ms: 200 },
+  { label: '4x', ms: 85 },
+];
+
+export function CodeEditorPane({
+  language,
+  code,
+  tabs,
+  activeTabId,
+  snippetTitlesById,
+  isFullscreen,
+  settings,
+  languageSelector,
+  bottomToolbar,
+  debugTrace,
+  debugStepIndex = 0,
+  isDebugPlaying = false,
+  debugSpeedMs = 450,
+  onSelectTab,
+  onAddTab,
+  onCloseTab,
+  onChange,
+  onSave,
+  onReset,
+  onToggleFullscreen,
+  onCursorChange,
+  onRunShortcut,
+  onStepFirst,
+  onStepBackward,
+  onStepForward,
+  onStepLast,
+  onToggleDebugPlay,
+  onChangeDebugSpeed,
+  onSelectDebugStep,
+  onExitDebug,
+}: CodeEditorPaneProps) {
+  const editorRef = useRef<monacoType.editor.IStandaloneCodeEditor | null>(null);
+  const monacoRef = useRef<typeof monacoType | null>(null);
+  const debugDecorationsRef = useRef<monacoType.editor.IEditorDecorationsCollection | null>(null);
+  const activeTabElementRef = useRef<HTMLDivElement | null>(null);
+
+  const hasSteps = Boolean(debugTrace && debugTrace.steps.length > 0);
+  const currentStep = hasSteps
+    ? debugTrace!.steps[Math.min(Math.max(debugStepIndex, 0), debugTrace!.steps.length - 1)]
+    : null;
+  const activeDebugLine = currentStep?.line ?? null;
+
+  useEffect(() => {
+    activeTabElementRef.current?.scrollIntoView({
+      block: 'nearest',
+      inline: 'nearest',
+      behavior: 'smooth',
+    });
+  }, [activeTabId, tabs.length]);
+
+  const resolvedFontFamily = resolveEditorFontStack(
+    settings.fontFamily,
+    Boolean(settings.fontLigatures),
+  );
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    const monacoInstance = monacoRef.current;
+    if (!editor) return;
+    editor.updateOptions({
+      fontSize: settings.fontSize,
+      fontFamily: resolvedFontFamily,
+      fontLigatures: Boolean(settings.fontLigatures),
+      tabSize: settings.tabSize,
+      wordWrap: settings.wordWrap ? 'on' : 'off',
+    });
+    if (monacoInstance?.editor?.remeasureFonts) {
+      monacoInstance.editor.remeasureFonts();
+    }
+  }, [
+    settings.fontSize,
+    resolvedFontFamily,
+    settings.fontLigatures,
+    settings.tabSize,
+    settings.wordWrap,
+  ]);
+
+  const monacoTheme =
+    settings.theme === 'light'
+      ? 'codeforge-light'
+      : settings.theme === 'midnight'
+        ? 'codeforge-midnight'
+        : settings.theme === 'high-contrast'
+          ? 'codeforge-high-contrast'
+          : 'codeforge-dark';
+
+  useEffect(() => {
+    const monacoInstance = monacoRef.current;
+    if (monacoInstance?.editor?.setTheme) {
+      monacoInstance.editor.setTheme(monacoTheme);
+    }
+  }, [monacoTheme]);
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    const monacoInstance = monacoRef.current;
+    if (!editor || !monacoInstance) return;
+
+    editor.updateOptions({ glyphMargin: hasSteps });
+
+    if (!debugDecorationsRef.current) {
+      debugDecorationsRef.current = editor.createDecorationsCollection([]);
+    }
+
+    if (activeDebugLine && activeDebugLine >= 1) {
+      const model = editor.getModel();
+      const maxLine = model ? model.getLineCount() : activeDebugLine;
+      const safeLine = Math.min(Math.max(1, activeDebugLine), maxLine);
+      debugDecorationsRef.current.set([
+        {
+          range: new monacoInstance.Range(safeLine, 1, safeLine, 1),
+          options: {
+            isWholeLine: true,
+            className: 'cf-debug-active-line',
+            linesDecorationsClassName: 'cf-debug-active-gutter',
+            glyphMarginClassName: 'cf-debug-active-glyph',
+          },
+        },
+      ]);
+      editor.revealLineInCenterIfOutsideViewport(
+        safeLine,
+        monacoInstance.editor.ScrollType.Smooth,
+      );
+    } else {
+      debugDecorationsRef.current.clear();
+    }
+  }, [activeDebugLine, hasSteps, debugStepIndex, activeTabId]);
+
+  const handleMount: OnMount = (editor, monacoInstance) => {
+    editorRef.current = editor;
+    monacoRef.current = monacoInstance;
+    debugDecorationsRef.current = editor.createDecorationsCollection([]);
+    monacoInstance.editor.setTheme(monacoTheme);
+
+    editor.onDidChangeCursorPosition((e) => {
+      onCursorChange(e.position.lineNumber, e.position.column);
+    });
+
+    editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.Enter, () => {
+      onRunShortcut();
+    });
+
+    editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyS, () => {
+      onSave();
+    });
+  };
+
+  const handleFormat = () => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const action = editor.getAction('editor.action.formatDocument');
+    if (action) {
+      void action.run();
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full w-full rounded-lg border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] overflow-hidden">
+      {/* Editor card top header with language selector, scrollable workspace tabs, and actions */}
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--cf-border)] bg-[var(--cf-bg-panel)] shrink-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <div className="shrink-0">{languageSelector}</div>
+
+          <div className="flex items-center gap-1 min-w-0 flex-1">
+            <div
+              role="tablist"
+              aria-label="Open code tabs"
+              onWheel={(e) => {
+                if (e.deltaY !== 0) {
+                  e.currentTarget.scrollLeft += e.deltaY;
+                }
+              }}
+              className="flex items-center gap-1 min-w-0 overflow-x-auto cf-tab-scroll py-0.5"
+            >
+              {tabs.map((tab) => {
+                const isActive = tab.id === activeTabId;
+                const tabLang = LANGUAGE_MAP[tab.languageId];
+                const tabDirty = tab.code !== tab.savedCodeSnapshot;
+                const snippetTitle = tab.activeSnippetId
+                  ? snippetTitlesById[tab.activeSnippetId]
+                  : undefined;
+                const label = snippetTitle
+                  ? snippetTitle
+                  : `${tab.index} · ${tabLang?.shortName ?? tab.languageId}`;
+
+                return (
+                  <div
+                    key={tab.id}
+                    ref={isActive ? activeTabElementRef : undefined}
+                    role="tab"
+                    aria-selected={isActive}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-md border text-xs transition-colors shrink-0 max-w-[140px] ${
+                      isActive
+                        ? 'border-sky-500/60 bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)] font-medium'
+                        : 'border-[var(--cf-border)] bg-[var(--cf-bg-app)]/60 text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]/60'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectTab(tab.id)}
+                      title={
+                        snippetTitle
+                          ? `${snippetTitle} (${tabLang?.name ?? tab.languageId})`
+                          : `${tabLang?.name ?? tab.languageId} · Slide ${tab.index}`
+                      }
+                      className="flex items-center gap-1.5 min-w-0 truncate text-left"
+                    >
+                      <span className="truncate font-mono">{label}</span>
+                      {tabDirty && (
+                        <span
+                          aria-label="Unsaved changes"
+                          className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                        />
+                      )}
+                    </button>
+                    {tabs.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCloseTab(tab.id);
+                        }}
+                        aria-label={`Close ${label}`}
+                        title="Close tab"
+                        className="p-0.5 rounded text-[var(--cf-text-muted)] hover:text-rose-400 hover:bg-[var(--cf-bg-panel)] transition-colors shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={onAddTab}
+              title="Add new tab"
+              aria-label="Add new code tab"
+              className="p-1.5 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)]/60 text-[var(--cf-text-muted)] hover:text-sky-400 hover:border-sky-500/50 hover:bg-[var(--cf-bg-elevated)] transition-colors shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          {language.supportsFormatting && (
+            <button
+              type="button"
+              onClick={handleFormat}
+              title="Format code"
+              aria-label="Format code"
+              className="flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Format</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onSave}
+            title="Save snippet (Ctrl/Cmd + S)"
+            aria-label="Save snippet"
+            className="p-1.5 rounded text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] transition-colors"
+          >
+            <Save className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onReset}
+            title="Reset to starter template"
+            aria-label="Reset code"
+            className="p-1.5 rounded text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] transition-colors"
+          >
+            <RotateCcw className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            title={isFullscreen ? 'Exit fullscreen editor' : 'Fullscreen editor'}
+            aria-label={isFullscreen ? 'Exit fullscreen editor' : 'Fullscreen editor'}
+            className="p-1.5 rounded text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] transition-colors"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-4 h-4" />
+            ) : (
+              <Maximize2 className="w-4 h-4" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Monaco Editor Surface with ErrorBoundary fallback */}
+      <div className="flex-1 min-h-0 relative bg-[var(--cf-bg-app)]">
+        <ErrorBoundary
+          fallback={() => (
+            <textarea
+              value={code}
+              onChange={(e) => onChange(e.target.value)}
+              spellCheck={false}
+              aria-label="Fallback code editor"
+              className="w-full h-full p-4 bg-[var(--cf-bg-app)] text-[var(--cf-text-primary)] font-mono text-sm leading-relaxed resize-none focus:outline-none"
+            />
+          )}
+        >
+          <Editor
+            height="100%"
+            width="100%"
+            language={language.monacoLanguage}
+            value={code}
+            theme={monacoTheme}
+            loading={
+              <div className="p-4 text-xs font-mono text-[var(--cf-text-muted)]">
+                Initializing editor...
+              </div>
+            }
+            onChange={(val) => onChange(val ?? '')}
+            onMount={handleMount}
+            options={{
+              fontSize: settings.fontSize,
+              fontFamily: resolvedFontFamily,
+              fontLigatures: Boolean(settings.fontLigatures),
+              tabSize: settings.tabSize,
+              insertSpaces: true,
+              wordWrap: settings.wordWrap ? 'on' : 'off',
+              minimap: { enabled: false },
+              lineNumbers: 'on',
+              matchBrackets: 'always',
+              autoClosingBrackets: 'always',
+              autoClosingQuotes: 'always',
+              automaticLayout: true,
+              scrollBeyondLastLine: false,
+              padding: { top: 12, bottom: 12 },
+              smoothScrolling: true,
+              cursorBlinking: 'smooth',
+              renderLineHighlight: 'line',
+              suggestOnTriggerCharacters: true,
+              quickSuggestions: true,
+            }}
+          />
+        </ErrorBoundary>
+      </div>
+
+      {/* Debug Step Transport & Speed Control Bar */}
+      {hasSteps && currentStep && debugTrace && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-t border-amber-500/30 bg-amber-500/5 shrink-0">
+          <div className="flex items-center gap-2 text-xs font-mono tabular-nums min-w-0">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                isDebugPlaying ? 'bg-amber-400 animate-ping' : 'bg-amber-400'
+              }`}
+            />
+            <span className="font-semibold text-amber-400 whitespace-nowrap">
+              Line {currentStep.line}
+            </span>
+            <span className="text-[var(--cf-text-muted)] truncate">
+              · {currentStep.functionName}()
+            </span>
+            <span className="text-[var(--cf-text-muted)] whitespace-nowrap">
+              · Step {debugStepIndex + 1}/{debugTrace.steps.length}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              onClick={onStepFirst}
+              disabled={debugStepIndex <= 0}
+              title="First step"
+              aria-label="First step"
+              className="p-1 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] disabled:opacity-40 disabled:pointer-events-none"
+            >
+              <SkipBack className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onStepBackward}
+              disabled={debugStepIndex <= 0}
+              title="Step backward"
+              aria-label="Step backward"
+              className="flex items-center gap-1 px-2 py-1 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-xs font-medium text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] disabled:opacity-40 disabled:pointer-events-none"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Back</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleDebugPlay}
+              title={isDebugPlaying ? 'Pause auto step' : 'Auto execute steps'}
+              aria-label={isDebugPlaying ? 'Pause auto step' : 'Auto execute steps'}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold transition-colors ${
+                isDebugPlaying
+                  ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                  : 'bg-sky-600 text-white hover:bg-sky-500'
+              }`}
+            >
+              {isDebugPlaying ? (
+                <>
+                  <Pause className="w-3.5 h-3.5" />
+                  <span>Pause</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>Auto</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={onStepForward}
+              disabled={debugStepIndex >= debugTrace.steps.length - 1}
+              title="Step forward"
+              aria-label="Step forward"
+              className="flex items-center gap-1 px-2 py-1 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-xs font-medium text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] disabled:opacity-40 disabled:pointer-events-none"
+            >
+              <span>Forward</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onStepLast}
+              disabled={debugStepIndex >= debugTrace.steps.length - 1}
+              title="Last step"
+              aria-label="Last step"
+              className="p-1 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] disabled:opacity-40 disabled:pointer-events-none"
+            >
+              <SkipForward className="w-3.5 h-3.5" />
+            </button>
+
+            <input
+              type="range"
+              min={0}
+              max={Math.max(0, debugTrace.steps.length - 1)}
+              value={debugStepIndex}
+              onChange={(e) => onSelectDebugStep?.(Number(e.target.value))}
+              aria-label="Debug timeline step scrubber"
+              className="w-20 sm:w-28 h-1.5 accent-amber-500 cursor-pointer mx-1"
+            />
+
+            <div className="flex items-center gap-1 pl-1 border-l border-[var(--cf-border)]">
+              <Gauge className="w-3.5 h-3.5 text-[var(--cf-text-muted)] shrink-0" />
+              <div className="flex items-center rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] p-0.5">
+                {DEBUG_SPEED_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => onChangeDebugSpeed?.(preset.ms)}
+                    className={`px-1.5 py-0.5 text-[11px] font-mono rounded transition-colors ${
+                      debugSpeedMs === preset.ms
+                        ? 'bg-amber-500 text-slate-950 font-semibold'
+                        : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onExitDebug}
+              title="Exit debugger"
+              aria-label="Exit debugger"
+              className="p-1 rounded text-[var(--cf-text-muted)] hover:text-rose-400 hover:bg-[var(--cf-bg-elevated)]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Toolbar inside Editor Card */}
+      {bottomToolbar}
+    </div>
+  );
+}

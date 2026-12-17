@@ -1,0 +1,172 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --cf-bg-app: #f1f5f9;
+  --cf-bg-panel: #ffffff;
+  --cf-bg-elevated: #e2e8f0;
+  --cf-border: #cbd5e1;
+  --cf-text-primary: #0f172a;
+  --cf-text-muted: #475569;
+}
+
+html.dark {
+  color-scheme: dark;
+  --cf-bg-app: #0b101b;
+  --cf-bg-panel: #101726;
+  --cf-bg-elevated: #162033;
+  --cf-border: #1e293b;
+  --cf-text-primary: #e2e8f0;
+  --cf-text-muted: #94a3b8;
+}
+
+html.dark.theme-midnight {
+  color-scheme: dark;
+  --cf-bg-app: #14151a;
+  --cf-bg-panel: #1c1e26;
+  --cf-bg-elevated: #262934;
+  --cf-border: #343948;
+  --cf-text-primary: #eceef4;
+  --cf-text-muted: #9ca3b8;
+}
+
+html.dark.theme-high-contrast {
+  color-scheme: dark;
+  --cf-bg-app: #000000;
+  --cf-bg-panel: #080a0f;
+  --cf-bg-elevated: #141821;
+  --cf-border: #475569;
+  --cf-text-primary: #ffffff;
+  --cf-text-muted: #cbd5e1;
+}
+
+@layer base {
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    font-family: 'Plus Jakarta Sans', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  code,
+  pre,
+  textarea.font-mono,
+  .font-mono {
+    font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', 'SFMono-Regular', Consolas, ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom thin scrollbars for IDE panels */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.38);
+}
+
+.cf-tab-scroll::-webkit-scrollbar {
+  height: 4px;
+}
+
+.cf-tab-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.32);
+  border-radius: 9999px;
+}
+
+.cf-tab-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.6);
+}
+
+@keyframes cfDebugLinePulse {
+  0% {
+    background-color: rgba(245, 158, 11, 0.28);
+    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.45);
+  }
+  50% {
+    background-color: rgba(245, 158, 11, 0.16);
+    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.22);
+  }
+  100% {
+    background-color: rgba(245, 158, 11, 0.28);
+    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.45);
+  }
+}
+
+@keyframes cfDebugArrowSlide {
+  0%,
+  100% {
+    transform: translateX(0);
+    opacity: 0.95;
+  }
+  50% {
+    transform: translateX(2px);
+    opacity: 1;
+  }
+}
+
+@keyframes cfVarHighlight {
+  0% {
+    background-color: rgba(56, 189, 248, 0.28);
+  }
+  100% {
+    background-color: rgba(56, 189, 248, 0.08);
+  }
+}
+
+.monaco-editor .cf-debug-active-line {
+  background-color: rgba(245, 158, 11, 0.2);
+  animation: cfDebugLinePulse 1.4s ease-in-out infinite;
+  transition: background-color 180ms ease;
+}
+
+:root:not(.dark) .monaco-editor .cf-debug-active-line {
+  background-color: rgba(245, 158, 11, 0.22);
+}
+
+.monaco-editor .cf-debug-active-gutter {
+  border-left: 3px solid #f59e0b;
+}
+
+.monaco-editor .cf-debug-active-glyph {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.monaco-editor .cf-debug-active-glyph::before {
+  content: '';
+  display: block;
+  width: 0;
+  height: 0;
+  margin-left: 4px;
+  border-top: 5px solid transparent;
+  border-bottom: 5px solid transparent;
+  border-left: 8px solid #f59e0b;
+  animation: cfDebugArrowSlide 0.9s ease-in-out infinite;
+}
+
+.cf-var-changed {
+  animation: cfVarHighlight 0.6s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

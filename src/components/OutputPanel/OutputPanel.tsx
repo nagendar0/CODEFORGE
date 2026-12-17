@@ -1,0 +1,521 @@
+import { useState } from 'react';
+import {
+  AlertCircle,
+  Bug,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Copy,
+  Download,
+  Eraser,
+  Eye,
+  Loader2,
+  OctagonX,
+} from 'lucide-react';
+import type {
+  DebugTraceResult,
+  ExecutionResult,
+  LanguageDefinition,
+  RuntimeInstallResult,
+  RuntimeStatus,
+} from '../../types/ide';
+
+interface OutputPanelProps {
+  language: LanguageDefinition;
+  code: string;
+  isRunning: boolean;
+  isDebugging: boolean;
+  debugTrace: DebugTraceResult | null;
+  debugStepIndex: number;
+  result: ExecutionResult | null;
+  runtime: RuntimeStatus | undefined;
+  isInstallingRuntime: boolean;
+  installResult?: RuntimeInstallResult;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  onClear: () => void;
+  onExitDebug: () => void;
+  onInstallRuntime: (languageId: string) => Promise<RuntimeInstallResult>;
+  onOpenRuntimes: () => void;
+}
+
+export function OutputPanel({
+  language,
+  code,
+  isRunning,
+  isDebugging,
+  debugTrace,
+  debugStepIndex,
+  result,
+  runtime,
+  isInstallingRuntime,
+  installResult,
+  collapsed,
+  onToggleCollapse,
+  onClear,
+  onExitDebug,
+  onInstallRuntime,
+  onOpenRuntimes,
+}: OutputPanelProps) {
+  const [activeTab, setActiveTab] = useState<'output' | 'compiler'>('output');
+  const [copied, setCopied] = useState(false);
+
+  const isDebugActive = Boolean(debugTrace);
+  const currentDebugStep =
+    debugTrace && debugTrace.steps.length > 0
+      ? debugTrace.steps[Math.min(Math.max(debugStepIndex, 0), debugTrace.steps.length - 1)]
+      : null;
+
+  const effectiveTab =
+    activeTab === 'compiler' && language.executionMode !== 'compiled'
+      ? 'output'
+      : activeTab;
+
+  const handleCopy = async () => {
+    const text = isDebugActive
+      ? [currentDebugStep?.stdout ?? debugTrace?.stdout, currentDebugStep?.stderr ?? debugTrace?.stderr]
+          .filter(Boolean)
+          .join('\n')
+      : effectiveTab === 'compiler'
+        ? result?.compileOutput ?? ''
+        : [result?.stdout, result?.stderr].filter(Boolean).join('\n');
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  const renderStatusBadge = () => {
+    if (isDebugging) {
+      return (
+        <span className="flex items-center gap-1.5 text-xs font-medium text-amber-400">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          <span>Tracing</span>
+        </span>
+      );
+    }
+    if (isRunning) {
+      return (
+        <span className="flex items-center gap-1.5 text-xs font-medium text-sky-400">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          <span>Running</span>
+        </span>
+      );
+    }
+    if (debugTrace) {
+      return (
+        <span className="flex items-center gap-1.5 text-xs font-medium text-amber-400">
+          <Bug className="w-3.5 h-3.5" />
+          <span>
+            {currentDebugStep
+              ? `Step ${debugStepIndex + 1}/${debugTrace.steps.length} · Line ${currentDebugStep.line}`
+              : 'Debug'}
+          </span>
+        </span>
+      );
+    }
+    if (!result) return null;
+    switch (result.status) {
+      case 'succeeded':
+        return (
+          <span className="flex items-center gap-1.5 text-xs font-medium text-emerald-400">
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            <span>Succeeded</span>
+          </span>
+        );
+      case 'compile_error':
+        return (
+          <span className="flex items-center gap-1.5 text-xs font-medium text-rose-400">
+            <AlertCircle className="w-3.5 h-3.5" />
+            <span>Compilation Failed</span>
+          </span>
+        );
+      case 'runtime_error':
+        return (
+          <span className="flex items-center gap-1.5 text-xs font-medium text-rose-400">
+            <AlertCircle className="w-3.5 h-3.5" />
+            <span>Runtime Error</span>
+          </span>
+        );
+      case 'timed_out':
+        return (
+          <span className="flex items-center gap-1.5 text-xs font-medium text-amber-400">
+            <Clock className="w-3.5 h-3.5" />
+            <span>Timed Out</span>
+          </span>
+        );
+      case 'terminated':
+        return (
+          <span className="flex items-center gap-1.5 text-xs font-medium text-amber-400">
+            <OctagonX className="w-3.5 h-3.5" />
+            <span>Stopped</span>
+          </span>
+        );
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full rounded-lg border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--cf-border)] bg-[var(--cf-bg-panel)] shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h2 className="text-xs font-semibold tracking-wide text-[var(--cf-text-primary)]">
+            {isDebugActive ? 'Output & Observer' : 'Output'}
+          </h2>
+          {renderStatusBadge()}
+          {!isDebugActive && result && !isRunning && (
+            <div className="flex items-center gap-2 text-xs text-[var(--cf-text-muted)] font-mono tabular-nums truncate">
+              <span>· {result.durationMs} ms</span>
+              {result.exitCode !== null && <span>· exit {result.exitCode}</span>}
+            </div>
+          )}
+          {isDebugActive && debugTrace && (
+            <div className="hidden sm:flex items-center gap-2 text-xs text-[var(--cf-text-muted)] font-mono tabular-nums truncate">
+              <span>· {debugTrace.durationMs} ms</span>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {!collapsed && (
+            <>
+              {!isDebugActive && (
+                <div className="flex items-center rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('output')}
+                    className={`px-2 py-0.5 text-xs font-medium rounded transition-colors ${
+                      effectiveTab === 'output'
+                        ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
+                        : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                    }`}
+                  >
+                    Output
+                  </button>
+                  {language.executionMode === 'compiled' && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('compiler')}
+                      className={`px-2 py-0.5 text-xs font-medium rounded transition-colors ${
+                        effectiveTab === 'compiler'
+                          ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
+                          : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                      }`}
+                    >
+                      Compiler
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={handleCopy}
+                disabled={!result && !debugTrace}
+                title="Copy output"
+                className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
+              >
+                <Copy className="w-3 h-3" />
+                <span>{copied ? 'Copied' : 'Copy'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={isDebugActive ? onExitDebug : onClear}
+                disabled={!result && !debugTrace}
+                title={isDebugActive ? 'Clear debug view' : 'Clear output'}
+                className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
+              >
+                <Eraser className="w-3 h-3" />
+                <span>{isDebugActive ? 'Close Debug' : 'Clear'}</span>
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            title={collapsed ? 'Expand Output' : 'Collapse Output'}
+            aria-label={collapsed ? 'Expand Output' : 'Collapse Output'}
+            className="p-1 rounded text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]"
+          >
+            {collapsed ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <div className="flex-1 min-h-0 overflow-auto bg-[var(--cf-bg-app)]">
+          {isDebugging ? (
+            <div className="p-4 text-xs font-mono text-amber-400 flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>Tracing {language.name} execution step-by-step...</span>
+            </div>
+          ) : isDebugActive && debugTrace ? (
+            <div className="flex flex-col h-full min-h-0 divide-y divide-[var(--cf-border)]">
+              {/* Top: Step-by-Step Live Output */}
+              <div className="p-3 space-y-2 font-mono text-xs overflow-auto max-h-[48%]">
+                <div className="flex items-center justify-between text-[11px] font-sans font-semibold text-[var(--cf-text-muted)]">
+                  <span>Step Output</span>
+                  {currentDebugStep && (
+                    <span className="font-mono text-amber-400">
+                      Line {currentDebugStep.line} · {currentDebugStep.functionName}()
+                    </span>
+                  )}
+                </div>
+
+                {debugTrace.errorMessage && debugTrace.status !== 'succeeded' && (
+                  <div className="p-2 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400">
+                    {debugTrace.errorMessage}
+                  </div>
+                )}
+
+                {debugTrace.compileOutput && debugTrace.status === 'compile_error' && (
+                  <pre className="whitespace-pre-wrap break-words text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded p-2">
+                    {debugTrace.compileOutput}
+                  </pre>
+                )}
+
+                {currentDebugStep ? (
+                  <>
+                    {currentDebugStep.stdout ? (
+                      <pre className="whitespace-pre-wrap break-words text-[var(--cf-text-primary)] leading-relaxed">
+                        {currentDebugStep.stdout}
+                      </pre>
+                    ) : (
+                      <div className="text-[var(--cf-text-muted)] italic">
+                        No output produced up to Step {debugStepIndex + 1} yet.
+                      </div>
+                    )}
+                    {currentDebugStep.stderr && (
+                      <pre className="whitespace-pre-wrap break-words text-rose-400 leading-relaxed">
+                        {currentDebugStep.stderr}
+                      </pre>
+                    )}
+                  </>
+                ) : (
+                  debugTrace.stdout && (
+                    <pre className="whitespace-pre-wrap break-words text-[var(--cf-text-primary)] leading-relaxed">
+                      {debugTrace.stdout}
+                    </pre>
+                  )
+                )}
+
+                {debugTrace.truncatedTrace && (
+                  <div className="text-[11px] text-amber-400">
+                    Trace capped at {debugTrace.steps.length} execution steps.
+                  </div>
+                )}
+              </div>
+
+              {/* Bottom: Variable Observer */}
+              <div className="flex-1 min-h-0 p-3 flex flex-col gap-2 overflow-auto">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--cf-text-muted)]">
+                  <span className="flex items-center gap-1.5">
+                    <Eye className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Observer (Variables in Scope)</span>
+                  </span>
+                  {currentDebugStep && (
+                    <span className="font-mono text-[var(--cf-text-muted)]">
+                      event: {currentDebugStep.event}
+                    </span>
+                  )}
+                </div>
+
+                {!currentDebugStep ? (
+                  <div className="text-xs text-[var(--cf-text-muted)]">
+                    No execution steps recorded.
+                  </div>
+                ) : currentDebugStep.locals.length === 0 ? (
+                  <div className="text-xs text-[var(--cf-text-muted)] font-mono">
+                    No local variables in scope at Line {currentDebugStep.line}.
+                  </div>
+                ) : (
+                  <div className="border border-[var(--cf-border)] rounded-md overflow-hidden">
+                    <table className="w-full text-left border-collapse font-mono text-xs">
+                      <thead>
+                        <tr className="bg-[var(--cf-bg-panel)] border-b border-[var(--cf-border)] text-[11px] text-[var(--cf-text-muted)]">
+                          <th className="px-2.5 py-1.5 font-medium">Variable</th>
+                          <th className="px-2.5 py-1.5 font-medium">Value</th>
+                          <th className="px-2.5 py-1.5 font-medium">Type</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--cf-border)]/60">
+                        {currentDebugStep.locals.map((v) => (
+                          <tr
+                            key={v.name}
+                            className={v.changed ? 'cf-var-changed' : 'bg-transparent'}
+                          >
+                            <td className="px-2.5 py-1.5 font-semibold text-sky-400 whitespace-nowrap">
+                              <span className="inline-flex items-center gap-1.5">
+                                <span>{v.name}</span>
+                                {v.changed && (
+                                  <span className="px-1 py-0.2 rounded text-[9px] font-sans uppercase tracking-wider bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                                    changed
+                                  </span>
+                                )}
+                              </span>
+                            </td>
+                            <td className="px-2.5 py-1.5 text-[var(--cf-text-primary)] break-all">
+                              {v.value}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-[var(--cf-text-muted)] whitespace-nowrap">
+                              {v.type}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : isRunning ? (
+            <div className="p-4 text-xs font-mono text-[var(--cf-text-muted)]">
+              Executing {language.name} locally...
+            </div>
+          ) : !result ? (
+            <div className="p-4 space-y-3 text-xs text-[var(--cf-text-muted)]">
+              <p>
+                Click <span className="font-medium text-[var(--cf-text-primary)]">Run Code</span> or
+                press <span className="font-mono text-[var(--cf-text-primary)]">Ctrl/Cmd + Enter</span>{' '}
+                to compile and execute locally.
+              </p>
+              {runtime &&
+                (runtime.status === 'not_installed' || runtime.status === 'detection_failed') && (
+                  <div className="p-3 rounded-md border border-amber-500/30 bg-amber-500/5 space-y-2.5">
+                    <div className="font-medium text-amber-400">
+                      {language.name} runtime is not installed on this system
+                    </div>
+                    <p className="text-[var(--cf-text-muted)]">
+                      {runtime.missingDependency}. Install {language.name} directly to run programs
+                      locally.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isInstallingRuntime}
+                        onClick={() => void onInstallRuntime(language.id)}
+                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50 transition-colors"
+                      >
+                        {isInstallingRuntime ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {isInstallingRuntime
+                            ? `Installing ${language.name}...`
+                            : `Install ${language.name}`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onOpenRuntimes}
+                        className="px-2.5 py-1.5 text-xs font-medium rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]"
+                      >
+                        Runtimes
+                      </button>
+                    </div>
+                    {installResult && !installResult.success && installResult.errorMessage && (
+                      <div className="p-2 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400 font-mono text-[11px]">
+                        {installResult.errorMessage}
+                      </div>
+                    )}
+                  </div>
+                )}
+            </div>
+          ) : effectiveTab === 'compiler' ? (
+            <div className="p-3 font-mono text-xs whitespace-pre-wrap break-words">
+              {result.compileOutput ? (
+                <pre className={result.status === 'compile_error' ? 'text-rose-600 dark:text-rose-300' : 'text-amber-600 dark:text-amber-300'}>
+                  {result.compileOutput}
+                </pre>
+              ) : (
+                <span className="text-[var(--cf-text-muted)]">
+                  No compiler warnings or errors ({result.compileDurationMs} ms).
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="p-3 space-y-3 font-mono text-xs">
+              {result.errorMessage && result.status !== 'succeeded' && (
+                <div className="p-2.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300 space-y-2">
+                  <div>{result.errorMessage}</div>
+                  {result.phase === 'validation' &&
+                    runtime &&
+                    (runtime.status === 'not_installed' || runtime.status === 'detection_failed') && (
+                      <div className="flex flex-wrap items-center gap-2 font-sans">
+                        <button
+                          type="button"
+                          disabled={isInstallingRuntime}
+                          onClick={() => void onInstallRuntime(language.id)}
+                          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50 transition-colors"
+                        >
+                          {isInstallingRuntime ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {isInstallingRuntime
+                              ? `Installing ${language.name}...`
+                              : `Install ${language.name}`}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                </div>
+              )}
+
+              {result.compileOutput && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                    Compiler Diagnostics
+                  </div>
+                  <pre className="whitespace-pre-wrap break-words text-rose-600 dark:text-rose-300 bg-rose-500/10 dark:bg-rose-950/20 border border-rose-500/20 rounded p-2.5">
+                    {result.compileOutput}
+                  </pre>
+                </div>
+              )}
+
+              {result.stdout && (
+                <pre className="whitespace-pre-wrap break-words text-[var(--cf-text-primary)] leading-relaxed">
+                  {result.stdout}
+                </pre>
+              )}
+
+              {result.stderr && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold text-rose-400">
+                    Standard Error (stderr)
+                  </div>
+                  <pre className="whitespace-pre-wrap break-words text-rose-600 dark:text-rose-300 leading-relaxed">
+                    {result.stderr}
+                  </pre>
+                </div>
+              )}
+
+              {!result.stdout &&
+                !result.stderr &&
+                !result.compileOutput &&
+                result.status === 'succeeded' && (
+                  <div className="text-[var(--cf-text-muted)]">
+                    Program exited with code 0 and produced no output.
+                  </div>
+                )}
+
+              {result.truncated && (
+                <div className="text-[11px] text-amber-400">
+                  Output exceeded 256 KB buffer cap and was truncated.
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

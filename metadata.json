@@ -1,0 +1,6 @@
+{
+  "name": "CodeForge",
+  "description": "Lightweight, offline-first, cross-platform multi-language code compiler IDE with local execution, runtime detection, and SQLite snippet management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
