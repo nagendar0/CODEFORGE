@@ -24,6 +24,22 @@ export function createApp(dbPath?: string) {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/') || req.path === '/version.json') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+      if (req.headers['access-control-request-private-network'] === 'true') {
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   const db = new CodeForgeDatabase(dbPath);
   const detector = new RuntimeDetector();
   const engine = new ExecutionEngine(detector);
@@ -82,6 +98,23 @@ export function createApp(dbPath?: string) {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to install runtime',
+      });
+    }
+  });
+
+  app.post('/api/runtimes/uninstall', async (req, res) => {
+    try {
+      const body = req.body as { languageId?: unknown };
+      if (!body || typeof body.languageId !== 'string' || !LANGUAGE_MAP[body.languageId]) {
+        res.status(400).json({ error: 'Valid languageId is required' });
+        return;
+      }
+      const settings = db.getSettings();
+      const installResult = await installer.uninstall(body.languageId, settings.customPaths);
+      res.json({ installResult });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to uninstall runtime',
       });
     }
   });
@@ -309,12 +342,18 @@ export function createApp(dbPath?: string) {
 
   app.get('/version.json', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const currentVersion = getCurrentAppVersion();
     const versionFile = path.resolve(process.cwd(), 'public', 'version.json');
     if (fs.existsSync(versionFile)) {
-      res.sendFile(versionFile);
-      return;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(versionFile, 'utf8')) as Record<string, unknown>;
+        res.json({ ...parsed, version: currentVersion });
+        return;
+      } catch {
+        // fallback below
+      }
     }
-    res.json({ version: getCurrentAppVersion() });
+    res.json({ version: currentVersion });
   });
 
   // App updates & version check

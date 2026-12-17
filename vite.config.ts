@@ -123,6 +123,23 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          const distVersionFile = path.join(distDir, 'version.json');
+          if (fs.existsSync(distDir)) {
+            let meta: Record<string, unknown> = {};
+            try {
+              const pubVersion = path.resolve(__dirname, 'public', 'version.json');
+              if (fs.existsSync(pubVersion)) {
+                meta = JSON.parse(fs.readFileSync(pubVersion, 'utf8')) as Record<string, unknown>;
+              }
+            } catch {
+              // ignore malformed public/version.json
+            }
+            fs.writeFileSync(
+              distVersionFile,
+              JSON.stringify({ ...meta, version: APP_VERSION }, null, 2) + '\n',
+              'utf8',
+            );
+          }
         },
       },
     ],

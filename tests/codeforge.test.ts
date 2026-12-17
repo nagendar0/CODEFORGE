@@ -680,5 +680,148 @@ describe('Browser Built-in Fallback Runtime (C/C++/Python)', () => {
     expect(cppDebug.steps.length).toBeGreaterThan(1);
     expect(cppDebug.stdout.trim()).toBe('10');
   });
+
+  it('resolves valid HTTPS direct installer downloads for all external runtimes without setup guides', async () => {
+    const { resolveDirectRuntimeDownload } = await import(
+      '../src/utils/runtimeDirectDownloads'
+    );
+    const externalIds = ['rust', 'go', 'zig', 'java', 'csharp', 'php', 'ruby', 'kotlin', 'swift', 'dart'];
+    for (const id of externalIds) {
+      const info = await resolveDirectRuntimeDownload(id);
+      expect(info.languageId).toBe(id);
+      expect(info.url).toMatch(/^https:\/\//);
+      expect(info.filename.length).toBeGreaterThan(3);
+    }
+  });
+
+  it('supports runtime uninstall protection for built-ins and clean status for external runtimes', async () => {
+    const detector = new RuntimeDetector();
+    const installer = new RuntimeInstaller(detector);
+
+    const builtinAttempt = await installer.uninstall('cpp');
+    expect(builtinAttempt.success).toBe(false);
+    expect(builtinAttempt.method).toBe('built-in');
+
+    const alreadyRemoved = await installer.uninstall('zig');
+    expect(alreadyRemoved.success).toBe(true);
+    expect(alreadyRemoved.action).toBe('uninstall');
+    expect(alreadyRemoved.runtime.status).toBe('not_installed');
+
+    const { createApp } = await import('../server');
+    const { app, db } = createApp(':memory:');
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') throw new Error('Expected port');
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/runtimes/uninstall`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ languageId: 'zig' }),
+      });
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        installResult: { success: boolean; runtime: { status: string } };
+      };
+      expect(data.installResult.success).toBe(true);
+      expect(data.installResult.runtime.status).toBe('not_installed');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+      db.close();
+    }
+  });
 });
+
+describe('Full Workspace Backup & Companion Loopback Bridge', () => {
+  it('exports and restores settings & customPaths alongside snippets and folders', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeforge-backup-test-'));
+    const db1Path = path.join(tempDir, 'source.db');
+    const db2Path = path.join(tempDir, 'target.db');
+
+    try {
+      const db1 = new CodeForgeDatabase(db1Path);
+      const folder = db1.createFolder('Interview Prep');
+      db1.createSnippet({
+        title: 'Two Sum C++',
+        languageId: 'cpp',
+        code: 'int main() { return 0; }',
+        folderId: folder.id,
+        tags: ['arrays'],
+      });
+      db1.updateSettings({
+        fontSize: 17,
+        fontFamily: 'jetbrains-mono',
+        fontLigatures: true,
+        customPaths: { rust: '/opt/rust/bin/rustc' },
+      });
+
+      const backup = db1.exportBackup();
+      expect(backup.version).toBe(2);
+      expect(backup.settings?.fontSize).toBe(17);
+      expect(backup.settings?.fontFamily).toBe('jetbrains-mono');
+      expect(backup.settings?.customPaths.rust).toBe('/opt/rust/bin/rustc');
+      db1.close();
+
+      const db2 = new CodeForgeDatabase(db2Path);
+      const restoreRes = db2.restoreBackup(backup);
+      expect(restoreRes.foldersRestored).toBe(1);
+      expect(restoreRes.snippetsRestored).toBe(1);
+      expect(restoreRes.settingsRestored).toBe(true);
+
+      const restoredSettings = db2.getSettings();
+      expect(restoredSettings.fontSize).toBe(17);
+      expect(restoredSettings.fontFamily).toBe('jetbrains-mono');
+      expect(restoredSettings.fontLigatures).toBe(true);
+      expect(restoredSettings.customPaths.rust).toBe('/opt/rust/bin/rustc');
+      db2.close();
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('serves CORS and Private Network Access preflight headers for local companion requests', async () => {
+    const { createApp } = await import('../server');
+    const { app, db } = createApp(':memory:');
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') throw new Error('Expected port');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const preflight = await fetch(`${baseUrl}/api/runtimes`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://codeforge.example.com',
+          'Access-Control-Request-Method': 'GET',
+          'Access-Control-Request-Private-Network': 'true',
+        },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
+      expect(preflight.headers.get('access-control-allow-private-network')).toBe('true');
+
+      const { ideBridge } = await import('../src/services/bridge');
+      expect(ideBridge.setLocalServerUrl('http://127.0.0.1:3000/')).toBe('http://127.0.0.1:3000');
+      expect(() => ideBridge.setLocalServerUrl('https://evil.example.com:3000')).toThrow(
+        /localhost|127\.0\.0\.1/i,
+      );
+      expect(ideBridge.setLocalServerUrl('')).toBe('http://localhost:3000');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+      db.close();
+    }
+  });
+});
+
+
 

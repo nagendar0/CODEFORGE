@@ -63,10 +63,21 @@ export interface RuntimeInstallResult {
   languageId: string;
   success: boolean;
   alreadyInstalled?: boolean;
+  action?: 'install' | 'uninstall';
   method: string;
   logs: string;
   errorMessage: string | null;
   runtime: RuntimeStatus;
+  downloadUrl?: string | null;
+  downloadFilename?: string | null;
+  osLabel?: string | null;
+}
+
+export interface RuntimeProgressState {
+  languageId: string;
+  action: 'install' | 'uninstall';
+  percent: number;
+  stage: string;
 }
 
 export interface ExecutionRequest {
@@ -152,6 +163,7 @@ export interface SnippetBackupPayload {
   exportedAt: string;
   folders: SnippetFolder[];
   snippets: Snippet[];
+  settings?: AppSettings;
 }
 
 export interface AppSettings {

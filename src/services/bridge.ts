@@ -21,12 +21,42 @@ import {
   executeInBrowser,
   getBrowserBuiltinRuntimes,
   isBrowserBuiltinLanguage,
+  markBrowserRuntimeDownloaded,
+  unmarkBrowserRuntimeDownloaded,
 } from '../utils/browserRuntime';
+import {
+  resolveDirectRuntimeDownload,
+  triggerBrowserDirectDownload,
+} from '../utils/runtimeDirectDownloads';
 import { normalizeRuntimeList, normalizeRuntimeStatus } from '../utils/runtimeStatus';
 
 const LOCAL_SNIPPETS_KEY = 'codeforge_offline_snippets_v1';
 const LOCAL_FOLDERS_KEY = 'codeforge_offline_folders_v1';
 const LOCAL_RECENTS_KEY = 'codeforge_offline_recents_v1';
+const LOCAL_SETTINGS_KEY = 'codeforge_app_settings_v1';
+const LOCAL_COMPANION_URL_KEY = 'codeforge_local_server_url_v1';
+const DEFAULT_COMPANION_URL = 'http://localhost:3000';
+
+function sanitizeLoopbackCompanionUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const isLoopback =
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '[::1]';
+    if (!isLoopback || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      throw new Error('Local companion server URL must use http://localhost or http://127.0.0.1.');
+    }
+    return parsed.origin;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Local companion')) throw err;
+    throw new Error('Invalid local companion URL (expected e.g. http://localhost:3000).');
+  }
+}
+
+let activeCompanionBaseUrl = '';
 
 function readJsonStorage<T>(key: string, fallback: T): T {
   if (typeof window === 'undefined') return fallback;
@@ -85,6 +115,8 @@ async function httpJson<T>(
   options?: RequestInit,
   timeoutMs = 12_000,
 ): Promise<T> {
+  const targetUrl =
+    url.startsWith('/api/') && activeCompanionBaseUrl ? `${activeCompanionBaseUrl}${url}` : url;
   const controller = new AbortController();
   const timer =
     typeof window !== 'undefined' && timeoutMs > 0
@@ -93,13 +125,16 @@ async function httpJson<T>(
 
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetch(targetUrl, {
       cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
       ...options,
     });
   } catch (err) {
+    if (url.startsWith('/api/') && activeCompanionBaseUrl) {
+      activeCompanionBaseUrl = '';
+    }
     const isTimeout = err instanceof Error && err.name === 'AbortError';
     throw new BackendUnavailableError(
       isTimeout
@@ -158,6 +193,23 @@ export const ideBridge = {
     return cachedBackendMode;
   },
 
+  getLocalServerUrl(): string {
+    if (typeof window === 'undefined') return DEFAULT_COMPANION_URL;
+    return window.localStorage.getItem(LOCAL_COMPANION_URL_KEY) || DEFAULT_COMPANION_URL;
+  },
+
+  getActiveCompanionUrl(): string {
+    return activeCompanionBaseUrl;
+  },
+
+  setLocalServerUrl(url: string): string {
+    const sanitized = url.trim() ? sanitizeLoopbackCompanionUrl(url) : DEFAULT_COMPANION_URL;
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(LOCAL_COMPANION_URL_KEY, sanitized);
+    }
+    return sanitized;
+  },
+
   async detectRuntimes(refresh = false): Promise<RuntimeStatus[]> {
     if (isTauriRuntime()) {
       cachedBackendMode = 'native';
@@ -172,6 +224,26 @@ export const ideBridge = {
       return normalizeRuntimeList(data);
     } catch (err) {
       if (isBackendUnavailableError(err)) {
+        const configuredCompanion = this.getLocalServerUrl();
+        const canProbeCompanion =
+          typeof window !== 'undefined' &&
+          configuredCompanion &&
+          configuredCompanion !== window.location.origin;
+
+        if (canProbeCompanion) {
+          try {
+            const companionData = await httpJson<unknown>(
+              `${configuredCompanion}/api/runtimes${refresh ? '?refresh=1' : ''}`,
+              undefined,
+              1100,
+            );
+            activeCompanionBaseUrl = configuredCompanion;
+            cachedBackendMode = 'native';
+            return normalizeRuntimeList(companionData);
+          } catch {
+            activeCompanionBaseUrl = '';
+          }
+        }
         cachedBackendMode = 'browser-builtin';
         return getBrowserBuiltinRuntimes();
       }
@@ -215,24 +287,72 @@ export const ideBridge = {
           runtime: rt,
         };
       }
-      const langDef = LANGUAGE_MAP[languageId];
-      const guide = langDef
-        ? [
-            `Windows: ${langDef.installGuide.windows}`,
-            `macOS: ${langDef.installGuide.macos}`,
-            `Linux: ${langDef.installGuide.linux}`,
-            '',
-            'Note: In this browser-only session, C, C++, and Python run built-in.',
-            'To install & run external compilers locally, start CodeForge via the Portable Bundle (npm start) or Desktop App.',
-          ].join('\n')
-        : '';
+      const download = await resolveDirectRuntimeDownload(languageId);
+      triggerBrowserDirectDownload(download.url, download.filename);
+      const updatedRt = markBrowserRuntimeDownloaded(languageId, {
+        filename: download.filename,
+        osLabel: download.osLabel,
+        url: download.url,
+      });
       return {
         languageId,
-        success: false,
-        method: 'setup-guide',
-        logs: guide,
-        errorMessage: `Local desktop or Node server needed to auto-install ${langDef?.name ?? languageId}.`,
-        runtime: rt,
+        success: true,
+        action: 'install',
+        method: 'direct-download',
+        logs: '',
+        errorMessage: null,
+        runtime: updatedRt,
+        downloadUrl: download.url,
+        downloadFilename: download.filename,
+        osLabel: download.osLabel,
+      };
+    }
+  },
+
+  async uninstallRuntime(languageId: string): Promise<RuntimeInstallResult> {
+    if (isTauriRuntime()) {
+      const res = await tauriInvoke<RuntimeInstallResult>('uninstall_runtime', { languageId });
+      const normalized = normalizeRuntimeStatus(res.runtime);
+      return normalized ? { ...res, action: 'uninstall', runtime: normalized } : { ...res, action: 'uninstall' };
+    }
+    try {
+      const data = await httpJson<{ installResult: RuntimeInstallResult }>(
+        '/api/runtimes/uninstall',
+        {
+          method: 'POST',
+          body: JSON.stringify({ languageId }),
+        },
+        300_000,
+      );
+      cachedBackendMode = 'native';
+      const normalized = normalizeRuntimeStatus(data.installResult?.runtime);
+      return normalized
+        ? { ...data.installResult, action: 'uninstall', runtime: normalized }
+        : { ...data.installResult, action: 'uninstall' };
+    } catch (err) {
+      if (!isBackendUnavailableError(err)) throw err;
+      cachedBackendMode = 'browser-builtin';
+      if (isBrowserBuiltinLanguage(languageId)) {
+        const rt = getBrowserBuiltinRuntimes().find((r) => r.languageId === languageId)!;
+        return {
+          languageId,
+          success: false,
+          action: 'uninstall',
+          method: 'built-in',
+          logs: '',
+          errorMessage: `${LANGUAGE_MAP[languageId]?.name ?? languageId} is built into CodeForge and cannot be uninstalled.`,
+          runtime: rt,
+        };
+      }
+      const updatedRt = unmarkBrowserRuntimeDownloaded(languageId);
+      return {
+        languageId,
+        success: true,
+        action: 'uninstall',
+        method: 'browser-remove',
+        logs: `Removed ${LANGUAGE_MAP[languageId]?.name ?? languageId} runtime entry.`,
+        errorMessage: null,
+        runtime: updatedRt,
       };
     }
   },
@@ -584,24 +704,35 @@ export const ideBridge = {
       return data.backup;
     } catch (err) {
       if (isBackendUnavailableError(err)) {
+        const cachedSettings = readJsonStorage<AppSettings | undefined>(
+          LOCAL_SETTINGS_KEY,
+          undefined,
+        );
         return {
-          version: 1,
+          version: 2,
           exportedAt: new Date().toISOString(),
           folders: readJsonStorage<SnippetFolder[]>(LOCAL_FOLDERS_KEY, []),
           snippets: readJsonStorage<Snippet[]>(LOCAL_SNIPPETS_KEY, []),
+          ...(cachedSettings ? { settings: cachedSettings } : {}),
         };
       }
       throw err;
     }
   },
 
-  async restoreBackup(backup: SnippetBackupPayload): Promise<{ foldersRestored: number; snippetsRestored: number }> {
+  async restoreBackup(
+    backup: SnippetBackupPayload,
+  ): Promise<{ foldersRestored: number; snippetsRestored: number; settingsRestored?: boolean }> {
     if (isTauriRuntime()) {
       const [foldersRestored, snippetsRestored] = await tauriInvoke<[number, number]>('restore_backup', { backup });
       return { foldersRestored, snippetsRestored };
     }
     try {
-      return await httpJson<{ foldersRestored: number; snippetsRestored: number }>('/api/backup/restore', {
+      return await httpJson<{
+        foldersRestored: number;
+        snippetsRestored: number;
+        settingsRestored?: boolean;
+      }>('/api/backup/restore', {
         method: 'POST',
         body: JSON.stringify({ backup }),
       });
@@ -611,7 +742,16 @@ export const ideBridge = {
         const snippets = Array.isArray(backup.snippets) ? backup.snippets : [];
         writeJsonStorage(LOCAL_FOLDERS_KEY, folders);
         writeJsonStorage(LOCAL_SNIPPETS_KEY, snippets);
-        return { foldersRestored: folders.length, snippetsRestored: snippets.length };
+        let settingsRestored = false;
+        if (backup.settings && typeof backup.settings === 'object') {
+          writeJsonStorage(LOCAL_SETTINGS_KEY, backup.settings);
+          settingsRestored = true;
+        }
+        return {
+          foldersRestored: folders.length,
+          snippetsRestored: snippets.length,
+          settingsRestored,
+        };
       }
       throw err;
     }

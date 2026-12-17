@@ -363,14 +363,19 @@ export class CodeForgeDatabase {
 
   public exportBackup(): SnippetBackupPayload {
     return {
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       folders: this.listFolders(),
       snippets: this.listSnippets(),
+      settings: this.getSettings(),
     };
   }
 
-  public restoreBackup(payload: SnippetBackupPayload): { foldersRestored: number; snippetsRestored: number } {
+  public restoreBackup(payload: SnippetBackupPayload): {
+    foldersRestored: number;
+    snippetsRestored: number;
+    settingsRestored?: boolean;
+  } {
     if (!payload || typeof payload !== 'object' || !Array.isArray(payload.snippets)) {
       throw new Error('Invalid backup archive format');
     }
@@ -405,7 +410,13 @@ export class CodeForgeDatabase {
       snippetsRestored++;
     }
 
-    return { foldersRestored, snippetsRestored };
+    let settingsRestored = false;
+    if (payload.settings && typeof payload.settings === 'object') {
+      this.updateSettings(payload.settings);
+      settingsRestored = true;
+    }
+
+    return { foldersRestored, snippetsRestored, settingsRestored };
   }
 
   public recordRecentLanguage(languageId: string): string[] {

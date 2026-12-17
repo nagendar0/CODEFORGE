@@ -115,8 +115,60 @@ export function isBrowserBuiltinLanguage(languageId: string): boolean {
   return BROWSER_BUILTIN_LANGUAGES.has(languageId);
 }
 
+const BROWSER_DOWNLOADED_RUNTIMES_KEY = 'codeforge_browser_downloaded_runtimes_v1';
+
+interface DownloadedRuntimeRecord {
+  filename: string;
+  osLabel: string;
+  url: string;
+  downloadedAt: string;
+}
+
+function readDownloadedRuntimes(): Record<string, DownloadedRuntimeRecord> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(BROWSER_DOWNLOADED_RUNTIMES_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, DownloadedRuntimeRecord>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function markBrowserRuntimeDownloaded(
+  languageId: string,
+  info: { filename: string; osLabel: string; url: string },
+): RuntimeStatus {
+  const records = readDownloadedRuntimes();
+  records[languageId] = {
+    ...info,
+    downloadedAt: new Date().toISOString(),
+  };
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(BROWSER_DOWNLOADED_RUNTIMES_KEY, JSON.stringify(records));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+  return getBrowserBuiltinRuntimes().find((r) => r.languageId === languageId)!;
+}
+
+export function unmarkBrowserRuntimeDownloaded(languageId: string): RuntimeStatus {
+  const records = readDownloadedRuntimes();
+  delete records[languageId];
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(BROWSER_DOWNLOADED_RUNTIMES_KEY, JSON.stringify(records));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+  return getBrowserBuiltinRuntimes().find((r) => r.languageId === languageId)!;
+}
+
 export function getBrowserBuiltinRuntimes(): RuntimeStatus[] {
   const checkedAt = new Date().toISOString();
+  const downloadedMap = readDownloadedRuntimes();
   return LANGUAGES.map((lang) => {
     if (lang.id === 'cpp') {
       return {
@@ -154,6 +206,19 @@ export function getBrowserBuiltinRuntimes(): RuntimeStatus[] {
         checkedAt,
       };
     }
+    const downloaded = downloadedMap[lang.id];
+    if (downloaded) {
+      return {
+        languageId: lang.id,
+        status: 'installed',
+        detectedBinary: lang.binaries[0] ?? lang.id,
+        resolvedPath: downloaded.filename,
+        version: `Downloaded (${downloaded.osLabel})`,
+        customPath: null,
+        missingDependency: null,
+        checkedAt,
+      };
+    }
     return {
       languageId: lang.id,
       status: 'not_installed',
@@ -161,7 +226,7 @@ export function getBrowserBuiltinRuntimes(): RuntimeStatus[] {
       resolvedPath: null,
       version: null,
       customPath: null,
-      missingDependency: `Local desktop or Node backend required for ${lang.runtimeLabel}`,
+      missingDependency: `Missing runtime: ${lang.binaries.join(' or ')} — click Install to download`,
       checkedAt,
     };
   });

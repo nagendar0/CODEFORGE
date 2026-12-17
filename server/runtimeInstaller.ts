@@ -582,4 +582,321 @@ export class RuntimeInstaller {
       errorMessage: 'No winget or Chocolatey package manager detected on Windows.',
     };
   }
+
+  public async uninstall(
+    languageId: string,
+    customPaths: Record<string, string> = {},
+  ): Promise<RuntimeInstallResult> {
+    const lang = LANGUAGE_MAP[languageId];
+    if (!lang) {
+      throw new Error(`Unsupported language identifier: ${languageId}`);
+    }
+
+    const existingPromise = this.activeInstalls.get(languageId);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const job = this.runUninstall(languageId, customPaths).finally(() => {
+      this.activeInstalls.delete(languageId);
+    });
+    this.activeInstalls.set(languageId, job);
+    return job;
+  }
+
+  private async runUninstall(
+    languageId: string,
+    customPaths: Record<string, string>,
+  ): Promise<RuntimeInstallResult> {
+    const lang = LANGUAGE_MAP[languageId]!;
+    const current = await this.detector.detectLanguage(lang, customPaths, true);
+
+    if (lang.builtin) {
+      return {
+        languageId,
+        success: false,
+        action: 'uninstall',
+        method: 'built-in',
+        logs: '',
+        errorMessage: `${lang.name} is built into CodeForge and cannot be uninstalled.`,
+        runtime: current,
+      };
+    }
+
+    if (current.status !== 'ready' && current.status !== 'installed') {
+      return {
+        languageId,
+        success: true,
+        action: 'uninstall',
+        method: 'not-installed',
+        logs: `${lang.name} is already uninstalled.`,
+        errorMessage: null,
+        runtime: current,
+      };
+    }
+
+    let method = '';
+    const logChunks: string[] = [];
+    let uninstallError: string | null = null;
+
+    try {
+      // Clean any CodeForge-managed toolchain files and bin symlinks first
+      const toolchainFolderMap: Record<string, string> = {
+        zig: 'zig',
+        kotlin: 'kotlin',
+        dart: 'dart',
+        csharp: 'dotnet',
+      };
+      const managedDir = toolchainFolderMap[languageId];
+      if (managedDir) {
+        const targetDir = path.join(CODEFORGE_TOOLCHAINS_DIR, managedDir);
+        if (fs.existsSync(targetDir)) {
+          fs.rmSync(targetDir, { recursive: true, force: true });
+          method = 'codeforge-toolchain';
+          logChunks.push(`Removed ${targetDir}`);
+        }
+      }
+      for (const bin of lang.binaries) {
+        const linkPath = path.join(CODEFORGE_BIN_DIR, bin);
+        try {
+          if (fs.existsSync(linkPath) || fs.lstatSync(linkPath)) {
+            fs.rmSync(linkPath, { force: true });
+            logChunks.push(`Removed ${linkPath}`);
+            if (!method) method = 'codeforge-bin';
+          }
+        } catch {
+          // ignore non-existent symlink
+        }
+      }
+
+      if (languageId === 'rust' && (await commandExists('rustup'))) {
+        const res = await runInstallProcess('rustup', ['self', 'uninstall', '-y']);
+        if (res.output) logChunks.push(res.output);
+        method = 'rustup self uninstall';
+        if (res.exitCode !== 0) {
+          uninstallError = `rustup uninstall failed (exit ${res.exitCode}).`;
+        }
+      }
+
+      const afterLocalCheck = await this.detector.detectLanguage(lang, customPaths, true);
+      if (afterLocalCheck.status === 'ready' || afterLocalCheck.status === 'installed') {
+        if (process.platform === 'linux') {
+          const res = await this.uninstallOnLinux(languageId, logChunks);
+          method = res.method || method;
+          uninstallError = res.errorMessage;
+        } else if (process.platform === 'darwin') {
+          const res = await this.uninstallOnMacOS(languageId, logChunks);
+          method = res.method || method;
+          uninstallError = res.errorMessage;
+        } else if (process.platform === 'win32') {
+          const res = await this.uninstallOnWindows(languageId, logChunks);
+          method = res.method || method;
+          uninstallError = res.errorMessage;
+        }
+      }
+    } catch (err) {
+      uninstallError = err instanceof Error ? err.message : String(err);
+      logChunks.push(uninstallError);
+    }
+
+    const refreshed = await this.detector.detectLanguage(lang, customPaths, true);
+    const removedCleanly = refreshed.status === 'not_installed';
+    const logs = logChunks.filter(Boolean).join('\n').trim();
+
+    if (!uninstallError && removedCleanly) {
+      return {
+        languageId,
+        success: true,
+        action: 'uninstall',
+        method: method || 'removed',
+        logs: logs || `Uninstalled ${lang.name}.`,
+        errorMessage: null,
+        runtime: refreshed,
+      };
+    }
+
+    return {
+      languageId,
+      success: false,
+      action: 'uninstall',
+      method: method || 'failed',
+      logs,
+      errorMessage:
+        uninstallError ??
+        `${lang.name} binary is still present at ${refreshed.resolvedPath ?? 'system PATH'}.`,
+      runtime: refreshed,
+    };
+  }
+
+  private async uninstallOnLinux(
+    languageId: string,
+    logChunks: string[],
+  ): Promise<{ method: string; errorMessage: string | null }> {
+    const hasApt = await commandExists('apt-get');
+    const hasDnf = !hasApt && (await commandExists('dnf'));
+    const hasPacman = !hasApt && !hasDnf && (await commandExists('pacman'));
+
+    const aptMap: Record<string, string[]> = {
+      c: ['gcc'],
+      cpp: ['g++'],
+      rust: ['rustc', 'cargo'],
+      go: ['golang-go'],
+      java: ['default-jdk'],
+      php: ['php-cli'],
+      ruby: ['ruby-full'],
+    };
+    const dnfMap: Record<string, string[]> = {
+      c: ['gcc'],
+      cpp: ['gcc-c++'],
+      rust: ['rust', 'cargo'],
+      go: ['golang'],
+      zig: ['zig'],
+      java: ['java-21-openjdk-devel'],
+      php: ['php-cli'],
+      ruby: ['ruby'],
+    };
+    const pacmanMap: Record<string, string[]> = {
+      c: ['gcc'],
+      cpp: ['gcc'],
+      rust: ['rust'],
+      go: ['go'],
+      zig: ['zig'],
+      java: ['jdk-openjdk'],
+      php: ['php'],
+      ruby: ['ruby'],
+      kotlin: ['kotlin'],
+      dart: ['dart'],
+    };
+
+    if (hasApt && aptMap[languageId]) {
+      const step = withSudoIfNeeded('apt-get', ['remove', '-y', ...aptMap[languageId]]);
+      const res = await runInstallProcess(step.command, step.args);
+      if (res.output) logChunks.push(res.output);
+      return {
+        method: `apt-get remove (${aptMap[languageId].join(' ')})`,
+        errorMessage: res.exitCode === 0 ? null : `apt-get remove failed (exit ${res.exitCode}).`,
+      };
+    }
+
+    if (hasDnf && dnfMap[languageId]) {
+      const step = withSudoIfNeeded('dnf', ['remove', '-y', ...dnfMap[languageId]]);
+      const res = await runInstallProcess(step.command, step.args);
+      if (res.output) logChunks.push(res.output);
+      return {
+        method: `dnf remove (${dnfMap[languageId].join(' ')})`,
+        errorMessage: res.exitCode === 0 ? null : `dnf remove failed (exit ${res.exitCode}).`,
+      };
+    }
+
+    if (hasPacman && pacmanMap[languageId]) {
+      const step = withSudoIfNeeded('pacman', ['-R', '--noconfirm', ...pacmanMap[languageId]]);
+      const res = await runInstallProcess(step.command, step.args);
+      if (res.output) logChunks.push(res.output);
+      return {
+        method: `pacman -R (${pacmanMap[languageId].join(' ')})`,
+        errorMessage: res.exitCode === 0 ? null : `pacman remove failed (exit ${res.exitCode}).`,
+      };
+    }
+
+    return {
+      method: 'linux-uninstall',
+      errorMessage: 'No supported package manager or managed toolchain found to uninstall.',
+    };
+  }
+
+  private async uninstallOnMacOS(
+    languageId: string,
+    logChunks: string[],
+  ): Promise<{ method: string; errorMessage: string | null }> {
+    const hasBrew = await commandExists('brew');
+    if (!hasBrew) {
+      return {
+        method: 'homebrew',
+        errorMessage: 'Homebrew (brew) is required for one-click uninstall on macOS.',
+      };
+    }
+    const brewMap: Record<string, { args: string[] }> = {
+      c: { args: ['uninstall', 'gcc'] },
+      cpp: { args: ['uninstall', 'gcc'] },
+      rust: { args: ['uninstall', 'rust'] },
+      go: { args: ['uninstall', 'go'] },
+      zig: { args: ['uninstall', 'zig'] },
+      java: { args: ['uninstall', 'openjdk'] },
+      csharp: { args: ['uninstall', '--cask', 'dotnet-sdk'] },
+      php: { args: ['uninstall', 'php'] },
+      ruby: { args: ['uninstall', 'ruby'] },
+      kotlin: { args: ['uninstall', 'kotlin'] },
+      swift: { args: ['uninstall', 'swift'] },
+      dart: { args: ['uninstall', 'dart'] },
+    };
+    const spec = brewMap[languageId];
+    if (!spec) {
+      return { method: 'homebrew', errorMessage: `No Homebrew formula mapped for ${languageId}.` };
+    }
+    const res = await runInstallProcess('brew', spec.args);
+    if (res.output) logChunks.push(res.output);
+    return {
+      method: `brew ${spec.args.join(' ')}`,
+      errorMessage: res.exitCode === 0 ? null : `Homebrew uninstall failed (exit ${res.exitCode}).`,
+    };
+  }
+
+  private async uninstallOnWindows(
+    languageId: string,
+    logChunks: string[],
+  ): Promise<{ method: string; errorMessage: string | null }> {
+    const hasWinget = await commandExists('winget');
+    const hasChoco = !hasWinget && (await commandExists('choco'));
+    const wingetIds: Record<string, string> = {
+      c: 'LLVM.LLVM',
+      cpp: 'LLVM.LLVM',
+      rust: 'Rustlang.Rustup',
+      go: 'GoLang.Go',
+      zig: 'zig.zig',
+      java: 'EclipseAdoptium.Temurin.21.JDK',
+      csharp: 'Microsoft.DotNet.SDK.8',
+      php: 'PHP.PHP',
+      ruby: 'RubyInstallerTeam.Ruby.3.3',
+      kotlin: 'JetBrains.Kotlin',
+      dart: 'Google.DartSDK',
+      swift: 'Swift.Toolchain',
+    };
+    if (hasWinget && wingetIds[languageId]) {
+      const id = wingetIds[languageId];
+      const res = await runInstallProcess('winget', ['uninstall', '--id', id, '-e']);
+      if (res.output) logChunks.push(res.output);
+      return {
+        method: `winget uninstall (${id})`,
+        errorMessage: res.exitCode === 0 ? null : `winget uninstall failed (exit ${res.exitCode}).`,
+      };
+    }
+    if (hasChoco) {
+      const chocoMap: Record<string, string> = {
+        c: 'mingw',
+        cpp: 'mingw',
+        rust: 'rust',
+        go: 'golang',
+        zig: 'zig',
+        java: 'temurin21',
+        csharp: 'dotnet-8.0-sdk',
+        php: 'php',
+        ruby: 'ruby',
+        kotlin: 'kotlinc',
+        dart: 'dart-sdk',
+      };
+      const pkg = chocoMap[languageId];
+      if (pkg) {
+        const res = await runInstallProcess('choco', ['uninstall', pkg, '-y']);
+        if (res.output) logChunks.push(res.output);
+        return {
+          method: `choco uninstall (${pkg})`,
+          errorMessage: res.exitCode === 0 ? null : `choco uninstall failed (exit ${res.exitCode}).`,
+        };
+      }
+    }
+    return {
+      method: 'windows-pkg',
+      errorMessage: 'No winget or Chocolatey package manager detected on Windows.',
+    };
+  }
 }

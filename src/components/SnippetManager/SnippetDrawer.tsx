@@ -51,7 +51,11 @@ interface SnippetDrawerProps {
   onCreateFolder: (name: string) => Promise<void>;
   onDeleteFolder: (id: string) => Promise<void>;
   onExportBackup: () => Promise<SnippetBackupPayload>;
-  onRestoreBackup: (payload: SnippetBackupPayload) => Promise<{ foldersRestored: number; snippetsRestored: number }>;
+  onRestoreBackup: (payload: SnippetBackupPayload) => Promise<{
+    foldersRestored: number;
+    snippetsRestored: number;
+    settingsRestored?: boolean;
+  }>;
   onImportSourceFile: (languageId: string, filename: string, content: string) => void;
 }
 
@@ -219,7 +223,7 @@ export function SnippetDrawer({
     a.download = `codeforge-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    setStatusMessage('Backup exported.');
+    setStatusMessage('Full workspace & snippets backup exported.');
   };
 
   const handleRestoreBackupChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -230,7 +234,7 @@ export function SnippetDrawer({
       const parsed = JSON.parse(text) as SnippetBackupPayload;
       const summary = await onRestoreBackup(parsed);
       setStatusMessage(
-        `Restored ${summary.snippetsRestored} snippets and ${summary.foldersRestored} folders.`,
+        `Restored ${summary.snippetsRestored} snippets, ${summary.foldersRestored} folders${summary.settingsRestored ? ', and settings/paths' : ''}.`,
       );
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Failed to restore backup');

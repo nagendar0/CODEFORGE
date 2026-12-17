@@ -126,10 +126,11 @@ export function LanguageSelector({
 
   const renderStatusLabel = (lang: LanguageDefinition) => {
     const rt = runtimes[lang.id];
+    const isOfflineEngine = rt?.resolvedPath === 'Built-in Engine';
     if (isRuntimeActive(rt)) {
       return (
         <span className="text-emerald-400">
-          {lang.builtin ? 'Built-in · Ready' : 'Ready'}
+          {isOfflineEngine ? 'Offline · Ready' : lang.builtin ? 'Built-in · Ready' : 'Ready'}
         </span>
       );
     }
@@ -140,7 +141,7 @@ export function LanguageSelector({
       return <span className="text-[var(--cf-text-muted)]">Not installed</span>;
     }
     if (backendStatus === 'offline') {
-      return <span className="text-amber-400">Server offline</span>;
+      return <span className="text-[var(--cf-text-muted)]">Local only</span>;
     }
     return <span className="text-[var(--cf-text-muted)]">Checking</span>;
   };
@@ -170,13 +171,15 @@ export function LanguageSelector({
         >
           ·{' '}
           {isRuntimeActive(activeRuntime)
-            ? 'Ready'
+            ? activeRuntime?.resolvedPath === 'Built-in Engine'
+              ? 'Offline Ready'
+              : 'Ready'
             : activeRuntime?.status === 'detection_failed'
               ? 'Check path'
               : activeRuntime || backendStatus === 'online'
-                ? 'Missing'
+                ? 'Install'
                 : backendStatus === 'offline'
-                  ? 'Offline'
+                  ? 'Local'
                   : 'Checking'}
         </span>
         <ChevronDown className="w-3.5 h-3.5 text-[var(--cf-text-muted)]" />

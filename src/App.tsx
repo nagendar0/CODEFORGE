@@ -28,7 +28,14 @@ import {
   getClientAppVersion,
   type UpdateProgressState,
 } from './utils/appVersion';
-import { isBrowserBuiltinLanguage } from './utils/browserRuntime';
+import {
+  isBrowserBuiltinLanguage,
+  markBrowserRuntimeDownloaded,
+} from './utils/browserRuntime';
+import {
+  resolveDirectRuntimeDownload,
+  triggerBrowserDirectDownload,
+} from './utils/runtimeDirectDownloads';
 import { isRuntimeActive } from './utils/runtimeStatus';
 import type {
   AppSettings,
@@ -36,6 +43,7 @@ import type {
   EditorTab,
   ExecutionResult,
   RuntimeInstallResult,
+  RuntimeProgressState,
   RuntimeStatus,
   Snippet,
   SnippetBackupPayload,
@@ -136,6 +144,8 @@ export default function App() {
   const [isDebugPlaying, setIsDebugPlaying] = useState(false);
   const [debugSpeedMs, setDebugSpeedMs] = useState(450);
   const [installingLanguageId, setInstallingLanguageId] = useState<string | null>(null);
+  const [uninstallingLanguageId, setUninstallingLanguageId] = useState<string | null>(null);
+  const [runtimeProgress, setRuntimeProgress] = useState<RuntimeProgressState | null>(null);
   const [installResults, setInstallResults] = useState<Record<string, RuntimeInstallResult>>({});
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
@@ -839,76 +849,217 @@ export default function App() {
     [settings],
   );
 
+  const runWithRuntimeProgress = useCallback(
+    async <T,>(
+      targetLangId: string,
+      action: 'install' | 'uninstall',
+      work: () => Promise<T>,
+    ): Promise<T> => {
+      const langName = LANGUAGE_MAP[targetLangId]?.name ?? targetLangId;
+      const stages =
+        action === 'install'
+          ? [
+              { percent: 15, stage: `Preparing ${langName} installer...` },
+              { percent: 38, stage: `Downloading ${langName} package...` },
+              { percent: 68, stage: `Installing ${langName} runtime...` },
+              { percent: 90, stage: `Verifying ${langName} installation...` },
+            ]
+          : [
+              { percent: 18, stage: `Preparing ${langName} removal...` },
+              { percent: 48, stage: `Uninstalling ${langName} runtime...` },
+              { percent: 78, stage: `Cleaning ${langName} paths & files...` },
+              { percent: 92, stage: `Updating runtime status...` },
+            ];
+
+      setRuntimeProgress({
+        languageId: targetLangId,
+        action,
+        percent: 5,
+        stage: stages[0].stage,
+      });
+
+      let currentPercent = 5;
+      let timer: number | null = null;
+      const startedAt = Date.now();
+
+      if (typeof window !== 'undefined') {
+        timer = window.setInterval(() => {
+          currentPercent = Math.min(92, currentPercent + (currentPercent < 60 ? 11 : 4));
+          const activeStage =
+            stages.find((s) => currentPercent <= s.percent)?.stage ?? stages[stages.length - 1].stage;
+          setRuntimeProgress({
+            languageId: targetLangId,
+            action,
+            percent: currentPercent,
+            stage: activeStage,
+          });
+        }, 120);
+      }
+
+      try {
+        const result = await work();
+        const elapsed = Date.now() - startedAt;
+        if (elapsed < 320) {
+          setRuntimeProgress({
+            languageId: targetLangId,
+            action,
+            percent: 72,
+            stage: stages[2].stage,
+          });
+          await new Promise((r) => setTimeout(r, 180));
+        }
+        setRuntimeProgress({
+          languageId: targetLangId,
+          action,
+          percent: 100,
+          stage: action === 'install' ? `${langName} ready` : `${langName} uninstalled`,
+        });
+        await new Promise((r) => setTimeout(r, 320));
+        return result;
+      } finally {
+        if (timer !== null && typeof window !== 'undefined') {
+          window.clearInterval(timer);
+        }
+        setRuntimeProgress(null);
+      }
+    },
+    [],
+  );
+
   const handleInstallRuntime = useCallback(
     async (targetLangId: string): Promise<RuntimeInstallResult> => {
       setInstallingLanguageId(targetLangId);
       try {
-        const res = await ideBridge.installRuntime(targetLangId);
-        setInstallResults((prev) => ({ ...prev, [targetLangId]: res }));
-        if (res.runtime) {
-          setRuntimes((prev) => ({ ...prev, [targetLangId]: res.runtime }));
-        }
-        const detectedMode = ideBridge.getBackendMode();
-        setBackendMode(detectedMode);
-        setBackendStatus('online');
-        setBackendError(null);
-        if (res.success && detectedMode === 'native') {
-          const updatedRuntimes = await ideBridge.detectRuntimes(true);
-          const map: Record<string, RuntimeStatus> = {};
-          for (const rt of updatedRuntimes) map[rt.languageId] = rt;
-          setRuntimes(map);
-        }
-        return res;
-      } catch (err) {
-        const backendDown = isBackendUnavailableError(err);
-        if (backendDown) {
-          setBackendStatus('offline');
-          setBackendMode('browser-builtin');
-          const msg =
-            err instanceof Error
-              ? err.message
-              : 'Local compiler server is unreachable on this host.';
-          setBackendError(msg);
-        }
-        const langDef = LANGUAGE_MAP[targetLangId];
-        const manualGuide = langDef
-          ? [
-              `Windows: ${langDef.installGuide.windows}`,
-              `macOS: ${langDef.installGuide.macos}`,
-              `Linux: ${langDef.installGuide.linux}`,
-              '',
-              'To enable automatic 1-click installs & local compilation:',
-              '1. Run CodeForge locally via the Portable Bundle (npm start) or native Desktop App, or',
-              '2. Open your active dev/production CodeForge server.',
-            ].join('\n')
-          : '';
-        const fallbackRuntime: RuntimeStatus = runtimes[targetLangId] ?? {
-          languageId: targetLangId,
-          status: 'not_installed',
-          detectedBinary: null,
-          resolvedPath: null,
-          version: null,
-          customPath: null,
-          missingDependency: backendDown
-            ? 'Local compiler backend unreachable on this host.'
-            : 'Installation failed.',
-          checkedAt: new Date().toISOString(),
-        };
-        const failedResult: RuntimeInstallResult = {
-          languageId: targetLangId,
-          success: false,
-          method: backendDown ? 'offline-guide' : 'error',
-          logs: manualGuide,
-          errorMessage: err instanceof Error ? err.message : 'Runtime installation failed.',
-          runtime: fallbackRuntime,
-        };
-        setInstallResults((prev) => ({ ...prev, [targetLangId]: failedResult }));
-        return failedResult;
+        return await runWithRuntimeProgress(targetLangId, 'install', async () => {
+          try {
+            const res = await ideBridge.installRuntime(targetLangId);
+            setInstallResults((prev) => ({ ...prev, [targetLangId]: res }));
+            if (res.runtime) {
+              setRuntimes((prev) => ({ ...prev, [targetLangId]: res.runtime }));
+            }
+            const detectedMode = ideBridge.getBackendMode();
+            setBackendMode(detectedMode);
+            setBackendStatus('online');
+            setBackendError(null);
+            if (res.success && detectedMode === 'native') {
+              const updatedRuntimes = await ideBridge.detectRuntimes(true);
+              const map: Record<string, RuntimeStatus> = {};
+              for (const rt of updatedRuntimes) map[rt.languageId] = rt;
+              setRuntimes(map);
+            }
+            return res;
+          } catch (err) {
+            const backendDown = isBackendUnavailableError(err);
+            if (backendDown) {
+              setBackendStatus('offline');
+              setBackendMode('browser-builtin');
+              const msg =
+                err instanceof Error
+                  ? err.message
+                  : 'Local compiler server is unreachable on this host.';
+              setBackendError(msg);
+              const download = await resolveDirectRuntimeDownload(targetLangId);
+              triggerBrowserDirectDownload(download.url, download.filename);
+              const updatedRt = markBrowserRuntimeDownloaded(targetLangId, {
+                filename: download.filename,
+                osLabel: download.osLabel,
+                url: download.url,
+              });
+              const directResult: RuntimeInstallResult = {
+                languageId: targetLangId,
+                success: true,
+                action: 'install',
+                method: 'direct-download',
+                logs: '',
+                errorMessage: null,
+                runtime: updatedRt,
+                downloadUrl: download.url,
+                downloadFilename: download.filename,
+                osLabel: download.osLabel,
+              };
+              setRuntimes((prev) => ({ ...prev, [targetLangId]: updatedRt }));
+              setInstallResults((prev) => ({ ...prev, [targetLangId]: directResult }));
+              return directResult;
+            }
+            const fallbackRuntime: RuntimeStatus = runtimes[targetLangId] ?? {
+              languageId: targetLangId,
+              status: 'not_installed',
+              detectedBinary: null,
+              resolvedPath: null,
+              version: null,
+              customPath: null,
+              missingDependency: 'Installation failed.',
+              checkedAt: new Date().toISOString(),
+            };
+            const failedResult: RuntimeInstallResult = {
+              languageId: targetLangId,
+              success: false,
+              action: 'install',
+              method: 'error',
+              logs: '',
+              errorMessage: err instanceof Error ? err.message : 'Runtime installation failed.',
+              runtime: fallbackRuntime,
+            };
+            setInstallResults((prev) => ({ ...prev, [targetLangId]: failedResult }));
+            return failedResult;
+          }
+        });
       } finally {
         setInstallingLanguageId(null);
       }
     },
-    [runtimes],
+    [runtimes, runWithRuntimeProgress],
+  );
+
+  const handleUninstallRuntime = useCallback(
+    async (targetLangId: string): Promise<RuntimeInstallResult> => {
+      setUninstallingLanguageId(targetLangId);
+      try {
+        return await runWithRuntimeProgress(targetLangId, 'uninstall', async () => {
+          try {
+            const res = await ideBridge.uninstallRuntime(targetLangId);
+            setInstallResults((prev) => ({ ...prev, [targetLangId]: res }));
+            if (res.runtime) {
+              setRuntimes((prev) => ({ ...prev, [targetLangId]: res.runtime }));
+            }
+            const detectedMode = ideBridge.getBackendMode();
+            setBackendMode(detectedMode);
+            if (res.success && detectedMode === 'native') {
+              const updatedRuntimes = await ideBridge.detectRuntimes(true);
+              const map: Record<string, RuntimeStatus> = {};
+              for (const rt of updatedRuntimes) map[rt.languageId] = rt;
+              setRuntimes(map);
+            }
+            return res;
+          } catch (err) {
+            const fallbackRuntime: RuntimeStatus = runtimes[targetLangId] ?? {
+              languageId: targetLangId,
+              status: 'not_installed',
+              detectedBinary: null,
+              resolvedPath: null,
+              version: null,
+              customPath: null,
+              missingDependency: null,
+              checkedAt: new Date().toISOString(),
+            };
+            const failedResult: RuntimeInstallResult = {
+              languageId: targetLangId,
+              success: false,
+              action: 'uninstall',
+              method: 'error',
+              logs: '',
+              errorMessage: err instanceof Error ? err.message : 'Runtime uninstall failed.',
+              runtime: fallbackRuntime,
+            };
+            setInstallResults((prev) => ({ ...prev, [targetLangId]: failedResult }));
+            return failedResult;
+          }
+        });
+      } finally {
+        setUninstallingLanguageId(null);
+      }
+    },
+    [runtimes, runWithRuntimeProgress],
   );
 
   const handleCheckForUpdates = useCallback(
@@ -1411,6 +1562,9 @@ export default function App() {
                 backendError={backendError}
                 isInstallingRuntime={installingLanguageId === activeLanguage.id}
                 installResult={installResults[activeLanguage.id]}
+                runtimeProgress={
+                  runtimeProgress?.languageId === activeLanguage.id ? runtimeProgress : null
+                }
                 collapsed={outputCollapsed}
                 onToggleCollapse={() => setOutputCollapsed((c) => !c)}
                 onClear={() => updateTabById(activeTab.id, (t) => ({ ...t, result: null }))}
@@ -1504,12 +1658,20 @@ export default function App() {
         onExportBackup={async (): Promise<SnippetBackupPayload> => ideBridge.exportBackup()}
         onRestoreBackup={async (payload) => {
           const summary = await ideBridge.restoreBackup(payload);
-          const [refreshedSnippets, refreshedFolders] = await Promise.all([
+          const [refreshedSnippets, refreshedFolders, updatedRuntimes] = await Promise.all([
             ideBridge.listSnippets(),
             ideBridge.listFolders(),
+            ideBridge.detectRuntimes(true),
           ]);
           setSnippets(refreshedSnippets);
           setFolders(refreshedFolders);
+          const rtMap: Record<string, RuntimeStatus> = {};
+          for (const rt of updatedRuntimes) rtMap[rt.languageId] = rt;
+          setRuntimes(rtMap);
+          if (payload.settings && typeof payload.settings === 'object') {
+            setSettings(payload.settings);
+            persistCachedSettings(payload.settings);
+          }
           return summary;
         }}
         onImportSourceFile={(importedLangId, _filename, content) => {
@@ -1537,6 +1699,8 @@ export default function App() {
         backendError={backendError}
         systemInfo={systemInfo}
         installingLanguageId={installingLanguageId}
+        uninstallingLanguageId={uninstallingLanguageId}
+        runtimeProgress={runtimeProgress}
         installResults={installResults}
         updateInfo={updateInfo}
         isCheckingUpdates={isCheckingUpdates}
@@ -1578,6 +1742,33 @@ export default function App() {
             throw err;
           }
         }}
+        onApplyCustomPath={async (targetLangId, customPath) => {
+          const nextCustomPaths = { ...settings.customPaths };
+          if (customPath.trim()) {
+            nextCustomPaths[targetLangId] = customPath.trim();
+          } else {
+            delete nextCustomPaths[targetLangId];
+          }
+          const nextSettings: AppSettings = {
+            ...settings,
+            customPaths: nextCustomPaths,
+          };
+          setSettings(nextSettings);
+          persistCachedSettings(nextSettings);
+          try {
+            const saved = await ideBridge.saveSettings(nextSettings);
+            setSettings(saved);
+            persistCachedSettings(saved);
+          } catch {
+            // browser-only fallback already persisted to localStorage
+          }
+          const updatedRuntimes = await ideBridge.detectRuntimes(true);
+          const map: Record<string, RuntimeStatus> = {};
+          for (const rt of updatedRuntimes) map[rt.languageId] = rt;
+          setRuntimes(map);
+          setBackendMode(ideBridge.getBackendMode());
+          return map[targetLangId];
+        }}
         onResetSettings={async () => {
           try {
             const reset = await ideBridge.resetSettings();
@@ -1608,6 +1799,7 @@ export default function App() {
           }
         }}
         onInstallRuntime={handleInstallRuntime}
+        onUninstallRuntime={handleUninstallRuntime}
         onCheckForUpdates={handleCheckForUpdates}
         onApplyUpdate={handleApplyUpdate}
         onCleanupTempFiles={async () => {

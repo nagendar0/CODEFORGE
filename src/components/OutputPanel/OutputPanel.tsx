@@ -20,6 +20,7 @@ import type {
   ExecutionResult,
   LanguageDefinition,
   RuntimeInstallResult,
+  RuntimeProgressState,
   RuntimeStatus,
 } from '../../types/ide';
 import { isRuntimeActive } from '../../utils/runtimeStatus';
@@ -37,6 +38,7 @@ interface OutputPanelProps {
   backendError?: string | null;
   isInstallingRuntime: boolean;
   installResult?: RuntimeInstallResult;
+  runtimeProgress?: RuntimeProgressState | null;
   collapsed: boolean;
   onToggleCollapse: () => void;
   onClear: () => void;
@@ -59,6 +61,7 @@ export function OutputPanel({
   backendError = null,
   isInstallingRuntime,
   installResult,
+  runtimeProgress = null,
   collapsed,
   onToggleCollapse,
   onClear,
@@ -469,22 +472,38 @@ export function OutputPanel({
                 to compile and execute locally.
               </p>
               {backendStatus === 'offline' && (
-                <div className="p-3 rounded-md border border-amber-500/30 bg-amber-500/10 space-y-2">
-                  <div className="font-medium text-amber-400">
-                    Local compiler server is unreachable
+                <div className="p-3 rounded-md border border-sky-500/30 bg-sky-500/10 space-y-2.5">
+                  <div className="font-medium text-sky-400">
+                    {language.name} runtime installer available
                   </div>
                   <p className="text-[var(--cf-text-muted)] leading-relaxed">
-                    {backendError ??
-                      'Code execution requires an active local server (npm start from the Portable Bundle, your active dev server, or the native desktop app).'}
+                    Download the official {language.name} ({language.runtimeLabel}) installer directly for your system, or use built-in C, C++, and Python immediately offline.
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isInstallingRuntime}
+                      onClick={() => void onInstallRuntime(language.id)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50 transition-colors"
+                    >
+                      {isInstallingRuntime ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {isInstallingRuntime
+                          ? `Preparing ${language.name}...`
+                          : `Install ${language.name}`}
+                      </span>
+                    </button>
                     {onRetryBackend && (
                       <button
                         type="button"
                         onClick={onRetryBackend}
-                        className="px-3 py-1.5 text-xs font-medium rounded bg-sky-600 hover:bg-sky-500 text-white transition-colors"
+                        className="px-2.5 py-1.5 text-xs font-medium rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]"
                       >
-                        Retry Server Connection
+                        Detect Local Server
                       </button>
                     )}
                     <button
@@ -495,6 +514,37 @@ export function OutputPanel({
                       Runtimes
                     </button>
                   </div>
+                  {runtimeProgress && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-mono">
+                        <span className="text-sky-400">{runtimeProgress.stage}</span>
+                        <span className="tabular-nums font-semibold text-[var(--cf-text-primary)]">
+                          {runtimeProgress.percent}%
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-[var(--cf-bg-app)] overflow-hidden">
+                        <div
+                          className="h-full bg-sky-500 transition-all duration-150"
+                          style={{ width: `${runtimeProgress.percent}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  {installResult?.success && installResult.downloadUrl && (
+                    <div className="flex items-center justify-between gap-2 p-2 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 text-[11px]">
+                      <span className="truncate">
+                        Downloading {language.name} ({installResult.downloadFilename ?? 'installer'})...
+                      </span>
+                      <a
+                        href={installResult.downloadUrl}
+                        download={installResult.downloadFilename ?? undefined}
+                        rel="noopener noreferrer"
+                        className="underline font-medium text-sky-400 shrink-0"
+                      >
+                        Download again
+                      </a>
+                    </div>
+                  )}
                 </div>
               )}
               {backendStatus !== 'offline' &&
@@ -534,6 +584,22 @@ export function OutputPanel({
                         Runtimes
                       </button>
                     </div>
+                    {runtimeProgress && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-mono">
+                          <span className="text-sky-400">{runtimeProgress.stage}</span>
+                          <span className="tabular-nums font-semibold text-[var(--cf-text-primary)]">
+                            {runtimeProgress.percent}%
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-[var(--cf-bg-app)] overflow-hidden">
+                          <div
+                            className="h-full bg-sky-500 transition-all duration-150"
+                            style={{ width: `${runtimeProgress.percent}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
                     {installResult && !installResult.success && installResult.errorMessage && (
                       <div className="p-2 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400 font-mono text-[11px]">
                         {installResult.errorMessage}
