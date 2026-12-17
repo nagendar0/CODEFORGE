@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { LANGUAGES } from '../../data/languages';
 import type { DownloadPackageDescriptor, DownloadTargetId } from '../../types/ide';
+import { PWAInstallButton } from '../PWAInstallButton';
 
 import heroImg from '../../assets/images/hero_codeforge_workspace_1797487980768.jpg';
 import compilerImg from '../../assets/images/feature_native_compiler_1797487980352.jpg';
@@ -29,46 +30,49 @@ const FALLBACK_PACKAGES: DownloadPackageDescriptor[] = [
   {
     id: 'win',
     osLabel: 'Windows 10 / 11 (x64)',
-    filename: 'CodeForge-Setup-1.0.0-Windows.ps1',
-    mimeType: 'text/plain; charset=utf-8',
+    filename: 'CodeForge_1.0.0_x64-setup.exe',
+    mimeType: 'application/octet-stream',
     version: '1.0.0',
-    formats: 'PowerShell Setup · Builds NSIS (.exe) & MSI',
-    requirements: 'Windows 10/11 64-bit · Node 20+ & Rust (auto-installed via winget)',
-    sizeBytes: 1750,
-    sha256: 'Computed on download manifest fetch',
+    formats: 'Standalone Desktop App (Creates Start Menu & Desktop Icon) · No Scripts',
+    requirements: 'Windows 10 / 11 · Chrome or Edge (1-click install) · Native .exe via GitHub Release',
+    sizeBytes: 2200000,
+    sha256: '',
+    installMode: 'app',
     launchSteps: [
-      'Right-click the downloaded .ps1 file and select "Run with PowerShell".',
-      'The script verifies Node.js + Rust, pulls the offline bundle, and builds the native .exe/.msi.',
+      'Click "Install CodeForge App" to install the IDE directly onto Windows with a Start Menu and Desktop icon (no script required).',
+      'Launch CodeForge anytime from your Desktop icon as a standalone window, or tag a release on GitHub to build the native .exe/.msi installer.',
     ],
   },
   {
     id: 'macos',
     osLabel: 'macOS 10.15+ (Apple Silicon & Intel)',
-    filename: 'CodeForge-Setup-1.0.0-macOS.command',
-    mimeType: 'application/x-sh; charset=utf-8',
+    filename: 'CodeForge_1.0.0_universal.dmg',
+    mimeType: 'application/octet-stream',
     version: '1.0.0',
-    formats: 'macOS Command Installer · Builds .app & .dmg',
-    requirements: 'macOS 10.15+ · Xcode CLT, Homebrew/Node 20+ & Rustup',
-    sizeBytes: 1380,
-    sha256: 'Computed on download manifest fetch',
+    formats: 'Standalone Desktop App (Creates Dock & Launchpad Icon) · No Scripts',
+    requirements: 'macOS 10.15+ · Chrome, Edge, or Safari (Add to Dock) · Native .dmg via GitHub Release',
+    sizeBytes: 2200000,
+    sha256: '',
+    installMode: 'app',
     launchSteps: [
-      'Run chmod +x CodeForge-Setup-1.0.0-macOS.command in Terminal.',
-      'Execute ./CodeForge-Setup-1.0.0-macOS.command to compile and package CodeForge.app.',
+      'Click "Install CodeForge App" (or Safari File -> Add to Dock) to install the CodeForge IDE with a Dock icon.',
+      'Open CodeForge directly from Spotlight or your Dock, or tag a release on GitHub to build the signed .dmg bundle.',
     ],
   },
   {
     id: 'linux',
     osLabel: 'Linux (Ubuntu, Debian, Fedora x64)',
-    filename: 'CodeForge-Setup-1.0.0-Linux.sh',
-    mimeType: 'application/x-sh; charset=utf-8',
+    filename: 'CodeForge_1.0.0_amd64.AppImage',
+    mimeType: 'application/octet-stream',
     version: '1.0.0',
-    formats: 'Shell Setup · Builds AppImage & .deb',
-    requirements: 'x86_64 Linux · WebKitGTK 4.1, Node 20+ & Cargo',
-    sizeBytes: 1460,
-    sha256: 'Computed on download manifest fetch',
+    formats: 'Standalone Desktop App (Creates App Launcher Icon) · No Scripts',
+    requirements: 'x86_64 Linux · Chromium / Chrome / Edge · Native AppImage/.deb via GitHub Release',
+    sizeBytes: 2200000,
+    sha256: '',
+    installMode: 'app',
     launchSteps: [
-      'Run chmod +x CodeForge-Setup-1.0.0-Linux.sh in your terminal.',
-      'Execute ./CodeForge-Setup-1.0.0-Linux.sh to build the AppImage and .deb packages.',
+      'Click "Install CodeForge App" to add the CodeForge icon directly to your Desktop and Applications menu.',
+      'Launch CodeForge as a standalone desktop window with local C++/Python execution, or trigger the GitHub Release workflow for .AppImage and .deb binaries.',
     ],
   },
   {
@@ -77,13 +81,14 @@ const FALLBACK_PACKAGES: DownloadPackageDescriptor[] = [
     filename: 'CodeForge-1.0.0-source.tar.gz',
     mimeType: 'application/gzip',
     version: '1.0.0',
-    formats: 'Complete Source Tarball (.tar.gz) · Web + Tauri 2 Desktop',
-    requirements: 'Any OS · Run npm install && npm start or npm run tauri:build',
-    sizeBytes: 185000,
-    sha256: 'Computed on download manifest fetch',
+    formats: 'Complete IDE + Tauri 2 Source Bundle (.tar.gz)',
+    requirements: 'Any OS · Node 20+ (or Rust + Tauri 2 to compile native .exe/.dmg/.deb)',
+    sizeBytes: 2200000,
+    sha256: '',
+    installMode: 'archive',
     launchSteps: [
-      'Extract with tar -xzf CodeForge-1.0.0-source.tar.gz into a new folder.',
-      'Run npm install && npm start for the local IDE or npm run tauri:build for desktop binaries.',
+      'Extract CodeForge-1.0.0-source.tar.gz into any folder.',
+      'Run npm install && npm start to launch locally or npm run tauri:build for native binaries.',
     ],
   },
 ];
@@ -143,8 +148,8 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
   const [selectedTarget, setSelectedTarget] = useState<DownloadTargetId>(detectedOs);
   const [packages, setPackages] = useState<DownloadPackageDescriptor[]>(FALLBACK_PACKAGES);
   const [manifestReady, setManifestReady] = useState(false);
-  const [downloadingId, setDownloadingId] = useState<DownloadTargetId | null>(null);
-  const [downloadedId, setDownloadedId] = useState<DownloadTargetId | null>(null);
+  const [downloadingSource, setDownloadingSource] = useState(false);
+  const [downloadedSource, setDownloadedSource] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [copiedHash, setCopiedHash] = useState(false);
 
@@ -157,61 +162,6 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
-  };
-
-  const buildFallbackScript = (target: Exclude<DownloadTargetId, 'source'>, origin: string): string => {
-    const sourceUrl = `${origin}/downloads/CodeForge-1.0.0-source.tar.gz`;
-    if (target === 'win') {
-      return `# CodeForge Desktop v1.0.0 — Windows Installer & Builder
-$ErrorActionPreference = "Stop"
-$InstallDir = Join-Path $env:LOCALAPPDATA "CodeForge"
-$SourceArchive = Join-Path $env:TEMP "CodeForge-1.0.0-source.tar.gz"
-$SourceUrl = "${sourceUrl}"
-Write-Host "=== CodeForge v1.0.0 Windows Desktop Setup ===" -ForegroundColor Cyan
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  winget install --id OpenJS.NodeJS.LTS --silent --accept-package-agreements --accept-source-agreements
-}
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-  winget install --id Rustlang.Rustup --silent --accept-package-agreements --accept-source-agreements
-}
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Invoke-WebRequest -Uri $SourceUrl -OutFile $SourceArchive
-tar -xzf $SourceArchive -C $InstallDir
-Push-Location $InstallDir
-try {
-  npm install
-  npm run tauri:build
-} finally {
-  Pop-Location
-}
-`;
-    }
-    if (target === 'macos') {
-      return `#!/usr/bin/env bash
-set -euo pipefail
-INSTALL_DIR="$HOME/Applications/CodeForge-Source"
-ARCHIVE="/tmp/CodeForge-1.0.0-source.tar.gz"
-SOURCE_URL="${sourceUrl}"
-mkdir -p "$INSTALL_DIR"
-curl -fL "$SOURCE_URL" -o "$ARCHIVE"
-tar -xzf "$ARCHIVE" -C "$INSTALL_DIR"
-cd "$INSTALL_DIR"
-npm install
-npm run tauri:build
-`;
-    }
-    return `#!/usr/bin/env bash
-set -euo pipefail
-INSTALL_DIR="$HOME/.local/share/codeforge-desktop"
-ARCHIVE="/tmp/CodeForge-1.0.0-source.tar.gz"
-SOURCE_URL="${sourceUrl}"
-mkdir -p "$INSTALL_DIR"
-curl -fL "$SOURCE_URL" -o "$ARCHIVE"
-tar -xzf "$ARCHIVE" -C "$INSTALL_DIR"
-cd "$INSTALL_DIR"
-npm install
-npm run tauri:build
-`;
   };
 
   useEffect(() => {
@@ -263,54 +213,28 @@ npm run tauri:build
     [],
   );
 
-  const triggerDownload = async (target: DownloadTargetId) => {
-    setSelectedTarget(target);
-    setDownloadingId(target);
+  const downloadSourceArchive = async () => {
+    setSelectedTarget('source');
+    setDownloadingSource(true);
     setDownloadError(null);
-    const pkg = packages.find((p) => p.id === target);
-    const fallbackName = pkg?.filename ?? `CodeForge-1.0.0-${target}`;
+    const filename = 'CodeForge-1.0.0-source.tar.gz';
 
     try {
-      const apiRes = await fetch(`/api/download/package/${encodeURIComponent(target)}`);
-      const apiType = (apiRes.headers.get('content-type') ?? '').toLowerCase();
-      if (apiRes.ok && !apiType.includes('text/html')) {
-        const blob = await apiRes.blob();
-        const disposition = apiRes.headers.get('Content-Disposition') ?? '';
-        const nameMatch = disposition.match(/filename="([^"]+)"/);
-        saveBlob(blob, nameMatch?.[1] ?? fallbackName);
-        setDownloadedId(target);
-        return;
-      }
-
-      const staticRes = await fetch(`/downloads/${encodeURIComponent(fallbackName)}`);
-      const staticType = (staticRes.headers.get('content-type') ?? '').toLowerCase();
-      if (staticRes.ok && !staticType.includes('text/html')) {
-        if (target === 'source') {
-          const blob = await staticRes.blob();
-          saveBlob(blob, fallbackName);
-        } else {
-          const rawText = await staticRes.text();
-          const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-          const patched = rawText.replace(/http:\/\/localhost:3000/g, origin);
-          saveBlob(new Blob([patched], { type: pkg?.mimeType ?? 'text/plain; charset=utf-8' }), fallbackName);
+      for (const endpoint of ['/api/download/package/source', `/downloads/${filename}`]) {
+        const res = await fetch(endpoint);
+        const type = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (res.ok && !type.includes('text/html')) {
+          const blob = await res.blob();
+          saveBlob(blob, filename);
+          setDownloadedSource(true);
+          return;
         }
-        setDownloadedId(target);
-        return;
       }
-
-      if (target !== 'source') {
-        const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-        const script = buildFallbackScript(target, origin);
-        saveBlob(new Blob([script], { type: pkg?.mimeType ?? 'text/plain; charset=utf-8' }), fallbackName);
-        setDownloadedId(target);
-        return;
-      }
-
-      throw new Error(`Download failed (${staticRes.status || apiRes.status})`);
+      throw new Error('Portable archive is unavailable right now.');
     } catch (err) {
-      setDownloadError(err instanceof Error ? err.message : 'Unable to download package.');
+      setDownloadError(err instanceof Error ? err.message : 'Unable to download archive.');
     } finally {
-      setDownloadingId(null);
+      setDownloadingSource(false);
     }
   };
 
@@ -329,12 +253,19 @@ npm run tauri:build
         // try next source
       }
     }
-    const text = packages.map((p) => `${p.sha256}  ${p.filename}`).join('\n') + '\n';
-    saveBlob(new Blob([text], { type: 'text/plain; charset=utf-8' }), filename);
+    const sourcePkg = packages.find((p) => p.id === 'source');
+    if (sourcePkg?.sha256) {
+      saveBlob(
+        new Blob([`${sourcePkg.sha256}  ${sourcePkg.filename}\n`], {
+          type: 'text/plain; charset=utf-8',
+        }),
+        filename,
+      );
+    }
   };
 
   const handleCopySha = async () => {
-    if (!activePackage) return;
+    if (!activePackage?.sha256) return;
     try {
       await navigator.clipboard.writeText(activePackage.sha256);
       setCopiedHash(true);
@@ -344,14 +275,11 @@ npm run tauri:build
     }
   };
 
-  const primaryOsShortName =
-    detectedPackage.id === 'win'
-      ? 'Windows'
-      : detectedPackage.id === 'macos'
-        ? 'macOS'
-        : detectedPackage.id === 'linux'
-          ? 'Linux'
-          : 'Desktop Archive';
+  const getOsShortName = (id: DownloadTargetId) =>
+    id === 'win' ? 'Windows' : id === 'macos' ? 'macOS' : id === 'linux' ? 'Linux' : 'Desktop';
+
+  const primaryOsShortName = getOsShortName(detectedPackage.id);
+  const selectedOsShortName = getOsShortName(activePackage.id);
 
   return (
     <div className="min-h-screen bg-[var(--cf-bg-app)] text-[var(--cf-text-primary)] overflow-x-hidden">
@@ -382,7 +310,7 @@ npm run tauri:build
               href="#downloads"
               className="hover:text-[var(--cf-text-primary)] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Downloads
+              Install App
             </a>
             <a
               href="#benchmarks"
@@ -401,13 +329,7 @@ npm run tauri:build
 
           {/* Zone 3: 1 primary action */}
           <div className="flex items-center shrink-0">
-            <a
-              href="#downloads"
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download App</span>
-            </a>
+            <PWAInstallButton variant="header" label="Install App" className="px-4 py-2 text-xs font-semibold rounded-md" />
           </div>
         </div>
       </header>
@@ -419,7 +341,7 @@ npm run tauri:build
             <div className="lg:col-span-5 flex flex-col justify-between gap-8">
               <div className="space-y-5">
                 <p className="text-xs font-medium text-[var(--cf-text-muted)]">
-                  Desktop Release 1.0.0 · Tauri 2 Native Shell · Windows, macOS &amp; Linux
+                  Release 1.0.0 · Standalone App Icon · Windows, macOS &amp; Linux
                 </p>
 
                 <h1
@@ -435,26 +357,17 @@ npm run tauri:build
 
                 <p className="text-base leading-relaxed text-[var(--cf-text-muted)] max-w-[60ch]">
                   CodeForge pairs Monaco editing with your native C++, C, Python, Rust, Go, and
-                  eight additional compilers. Step through variables line by line, save snippets to
-                  SQLite, and work completely offline.
+                  eight additional compilers. Install directly as a desktop app with its own
+                  icon — no setup scripts required.
                 </p>
               </div>
 
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => void triggerDownload(detectedPackage.id)}
-                    disabled={downloadingId === detectedPackage.id}
-                    className="inline-flex items-center gap-2 px-5 py-3 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>
-                      {downloadingId === detectedPackage.id
-                        ? 'Preparing Installer...'
-                        : `Download for ${primaryOsShortName}`}
-                    </span>
-                  </button>
+                  <PWAInstallButton
+                    variant="primary"
+                    label={`Install App for ${primaryOsShortName}`}
+                  />
 
                   <button
                     type="button"
@@ -472,7 +385,7 @@ npm run tauri:build
                     href="#downloads"
                     className="text-sky-600 dark:text-sky-400 hover:underline underline-offset-4"
                   >
-                    View all platforms &amp; SHA-256 checksums
+                    Platform details &amp; portable archive
                   </a>
                 </p>
               </div>
@@ -617,45 +530,48 @@ npm run tauri:build
               </div>
               <div className="sm:col-span-6 space-y-3">
                 <h3 className="text-base font-semibold text-[var(--cf-text-primary)]">
-                  04. One-Click Runtime Installer &amp; Desktop Shell
+                  04. One-Click Runtime Installer &amp; App Icon
                 </h3>
                 <p className="text-sm text-[var(--cf-text-muted)] leading-relaxed">
                   C++ and Python work out of the box. Install missing languages like Rust, Go,
-                  Zig, Java, or C# directly from the Runtimes panel, packaged inside a compact
-                  Tauri 2 desktop binary.
+                  Zig, Java, or C# directly from Settings, and launch CodeForge straight from its
+                  standalone desktop icon.
                 </p>
                 <p className="text-xs font-mono tabular-nums text-sky-600 dark:text-sky-400">
-                  Windows NSIS/MSI · macOS DMG · Linux AppImage/deb
+                  Windows Start Menu · macOS Dock · Linux App Launcher
                 </p>
               </div>
             </article>
           </div>
         </section>
 
-        {/* Platform Downloads Section */}
+        {/* Platform Install & Downloads Section */}
         <section
           id="downloads"
           className="max-w-[1200px] mx-auto px-6 py-12 lg:py-16 border-t border-[var(--cf-border)]"
         >
           <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-8">
-            <div className="max-w-xl">
-              <h2
-                style={{
-                  fontFamily: "'Outfit', 'Plus Jakarta Sans', sans-serif",
-                  textWrap: 'balance',
-                }}
-                className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--cf-text-primary)]"
-              >
-                Download CodeForge Desktop
-              </h2>
-              <p className="text-sm text-[var(--cf-text-muted)] mt-2">
-                Select your operating system to download the native installer script or pull the
-                complete portable source archive (
-                <code className="font-mono text-xs text-[var(--cf-text-primary)]">
-                  CodeForge-1.0.0-source.tar.gz
-                </code>
-                ).
-              </p>
+            <div className="flex items-start gap-4 max-w-xl">
+              <img
+                src="/pwa-192x192.png"
+                alt="CodeForge Desktop Icon"
+                className="w-12 h-12 rounded-xl border border-[var(--cf-border)] shrink-0 mt-0.5"
+              />
+              <div>
+                <h2
+                  style={{
+                    fontFamily: "'Outfit', 'Plus Jakarta Sans', sans-serif",
+                    textWrap: 'balance',
+                  }}
+                  className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--cf-text-primary)]"
+                >
+                  Install CodeForge Desktop App
+                </h2>
+                <p className="text-sm text-[var(--cf-text-muted)] mt-1.5">
+                  Install the standalone IDE directly with its own desktop icon — zero scripts — or
+                  download the portable archive.
+                </p>
+              </div>
             </div>
 
             {/* Interactive OS Switcher */}
@@ -669,7 +585,7 @@ npm run tauri:build
                   { id: 'win', label: 'Windows' },
                   { id: 'macos', label: 'macOS' },
                   { id: 'linux', label: 'Linux' },
-                  { id: 'source', label: 'Source (.tar.gz)' },
+                  { id: 'source', label: 'Portable (.tar.gz)' },
                 ] as const
               ).map((item) => {
                 const isActive = selectedTarget === item.id;
@@ -696,7 +612,7 @@ npm run tauri:build
             </div>
           </div>
 
-          {/* Primary Active Download Card */}
+          {/* Primary Active Install Card */}
           <div className="rounded-lg border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] p-6 sm:p-8">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
               <div className="lg:col-span-7 space-y-5">
@@ -710,89 +626,116 @@ npm run tauri:build
                     {activePackage.osLabel}
                   </h3>
                   <p className="text-sm text-[var(--cf-text-muted)] mt-1">
-                    {activePackage.formats} ·{' '}
-                    <span className="font-mono tabular-nums">
-                      {formatByteSize(activePackage.sizeBytes)}
-                    </span>
+                    {activePackage.formats}
                   </p>
                 </div>
 
                 <div className="space-y-2 text-xs text-[var(--cf-text-muted)]">
-                  <div>
-                    <span className="font-semibold text-[var(--cf-text-primary)]">Filename: </span>
-                    <span className="font-mono">{activePackage.filename}</span>
-                  </div>
                   <div>
                     <span className="font-semibold text-[var(--cf-text-primary)]">
                       Requirements:{' '}
                     </span>
                     <span>{activePackage.requirements}</span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <span className="font-semibold text-[var(--cf-text-primary)] flex items-center gap-1">
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                      <span>SHA-256:</span>
-                    </span>
-                    <code className="font-mono text-[11px] break-all text-[var(--cf-text-muted)]">
-                      {manifestReady ? activePackage.sha256 : 'Loading checksum...'}
-                    </code>
-                    {manifestReady && (
-                      <button
-                        type="button"
-                        onClick={() => void handleCopySha()}
-                        aria-label="Copy SHA-256 checksum"
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-[11px] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] transition-colors whitespace-nowrap shrink-0"
-                      >
-                        {copiedHash ? (
-                          <>
-                            <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                            <span>Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3 h-3" />
-                            <span>Copy</span>
-                          </>
+                  {activePackage.id === 'source' && (
+                    <>
+                      <div>
+                        <span className="font-semibold text-[var(--cf-text-primary)]">
+                          Package:{' '}
+                        </span>
+                        <span className="font-mono">
+                          {activePackage.filename} ({formatByteSize(activePackage.sizeBytes)})
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <span className="font-semibold text-[var(--cf-text-primary)] flex items-center gap-1">
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                          <span>SHA-256:</span>
+                        </span>
+                        <code className="font-mono text-[11px] break-all text-[var(--cf-text-muted)]">
+                          {manifestReady && activePackage.sha256
+                            ? activePackage.sha256
+                            : 'Verifying checksum...'}
+                        </code>
+                        {manifestReady && activePackage.sha256 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopySha()}
+                            aria-label="Copy SHA-256 checksum"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-[11px] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] transition-colors whitespace-nowrap shrink-0"
+                          >
+                            {copiedHash ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
                         )}
-                      </button>
-                    )}
-                  </div>
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => void triggerDownload(activePackage.id)}
-                    disabled={downloadingId === activePackage.id}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>
-                      {downloadingId === activePackage.id
-                        ? 'Downloading...'
-                        : `Download ${activePackage.filename}`}
-                    </span>
-                  </button>
+                  {activePackage.id === 'source' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void downloadSourceArchive()}
+                        disabled={downloadingSource}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>
+                          {downloadingSource
+                            ? 'Downloading Archive...'
+                            : `Download ${activePackage.filename}`}
+                        </span>
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={() => void triggerChecksumsDownload()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] hover:bg-[var(--cf-bg-elevated)] text-xs font-medium text-[var(--cf-text-primary)] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <span>SHA256SUMS.txt</span>
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => void triggerChecksumsDownload()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] hover:bg-[var(--cf-bg-elevated)] text-xs font-medium text-[var(--cf-text-primary)] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <span>SHA256SUMS.txt</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <PWAInstallButton
+                        variant="card"
+                        label={`Install CodeForge for ${selectedOsShortName}`}
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => void downloadSourceArchive()}
+                        disabled={downloadingSource}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] hover:bg-[var(--cf-bg-elevated)] text-xs font-medium text-[var(--cf-text-primary)] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <FileArchive className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                        <span>
+                          {downloadingSource ? 'Downloading...' : 'Portable Bundle (.tar.gz)'}
+                        </span>
+                      </button>
+                    </>
+                  )}
                 </div>
 
-                {downloadedId === activePackage.id && (
+                {downloadedSource && activePackage.id === 'source' && (
                   <p
                     role="status"
                     className="text-xs font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5"
                   >
                     <Check className="w-4 h-4 shrink-0" />
-                    <span>
-                      Started download of {activePackage.filename}. Follow the two setup steps on
-                      the right to launch on your machine.
-                    </span>
+                    <span>Downloaded {activePackage.filename}.</span>
                   </p>
                 )}
 
@@ -803,11 +746,11 @@ npm run tauri:build
                 )}
               </div>
 
-              {/* Setup Instructions Panel */}
+              {/* Setup Steps Panel */}
               <div className="lg:col-span-5 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] p-5 space-y-4">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cf-text-primary)]">
                   <Terminal className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-                  <span>Quick Setup Steps</span>
+                  <span>Direct App Installation</span>
                 </div>
 
                 <ol className="space-y-3 text-xs text-[var(--cf-text-muted)] leading-relaxed">
@@ -822,7 +765,7 @@ npm run tauri:build
                 </ol>
 
                 <div className="pt-3 border-t border-[var(--cf-border)] flex items-center justify-between text-xs">
-                  <span className="text-[var(--cf-text-muted)]">Prefer testing in browser?</span>
+                  <span className="text-[var(--cf-text-muted)]">Prefer opening immediately?</span>
                   <button
                     type="button"
                     onClick={onLaunchIde}
@@ -833,36 +776,6 @@ npm run tauri:build
                   </button>
                 </div>
               </div>
-            </div>
-
-            {/* Direct Quick-Links Row for All 4 Artifacts */}
-            <div className="mt-6 pt-5 border-t border-[var(--cf-border)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {packages.map((pkg) => (
-                <button
-                  key={pkg.id}
-                  type="button"
-                  onClick={() => void triggerDownload(pkg.id)}
-                  className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-md border text-left transition-colors ${
-                    selectedTarget === pkg.id
-                      ? 'border-sky-500/60 bg-[var(--cf-bg-elevated)]'
-                      : 'border-[var(--cf-border)] bg-[var(--cf-bg-app)] hover:bg-[var(--cf-bg-elevated)]'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[var(--cf-text-primary)] truncate">
-                      {pkg.osLabel.split('(')[0].trim()}
-                    </div>
-                    <div className="text-[11px] font-mono tabular-nums text-[var(--cf-text-muted)] truncate">
-                      {formatByteSize(pkg.sizeBytes)}
-                    </div>
-                  </div>
-                  {pkg.id === 'source' ? (
-                    <FileArchive className="w-4 h-4 text-sky-400 shrink-0" />
-                  ) : (
-                    <Download className="w-4 h-4 text-[var(--cf-text-muted)] shrink-0" />
-                  )}
-                </button>
-              ))}
             </div>
           </div>
         </section>
@@ -1022,7 +935,7 @@ npm run tauri:build
               Capabilities
             </a>
             <a href="#downloads" className="hover:text-[var(--cf-text-primary)] transition-colors">
-              Downloads
+              Install App
             </a>
             <button
               type="button"

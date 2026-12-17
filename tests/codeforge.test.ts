@@ -457,10 +457,9 @@ describe('App Update Checker', () => {
 });
 
 describe('Desktop Download Packages & Endpoints', () => {
-  it('builds manifest, OS installer scripts, and source tarball with valid SHA-256 hashes', async () => {
+  it('builds manifest descriptors and source tarball with valid SHA-256 hashes', async () => {
     const {
       getDownloadManifest,
-      buildInstallerPayload,
       ensureSourceArchive,
     } = await import('../server/downloadPackages');
 
@@ -468,20 +467,16 @@ describe('Desktop Download Packages & Endpoints', () => {
     expect(manifest.map((p) => p.id)).toEqual(['win', 'macos', 'linux', 'source']);
     for (const item of manifest) {
       expect(item.sha256).toMatch(/^[a-f0-9]{64}$/);
-      expect(item.sizeBytes).toBeGreaterThan(500);
+      expect(item.sizeBytes).toBeGreaterThan(10000);
       expect(item.launchSteps.length).toBeGreaterThan(0);
     }
-
-    const winScript = buildInstallerPayload('win', 'https://codeforge.example.com');
-    expect(winScript.filename).toContain('Windows.ps1');
-    expect(winScript.content.toString('utf8')).toContain('https://codeforge.example.com/api/download/package/source');
 
     const source = await ensureSourceArchive();
     expect(fs.existsSync(source.filePath)).toBe(true);
     expect(source.sizeBytes).toBeGreaterThan(10000);
   });
 
-  it('serves manifest, package binaries, and 404 for invalid target via Express app', async () => {
+  it('serves manifest, source tarball, checksums, and 404 for invalid target via Express app', async () => {
     const { createApp } = await import('../server');
     const { app, db } = createApp(':memory:');
 
@@ -499,9 +494,9 @@ describe('Desktop Download Packages & Endpoints', () => {
       const manifestJson = (await manifestRes.json()) as { packages: Array<{ id: string }> };
       expect(manifestJson.packages.map((p) => p.id)).toEqual(['win', 'macos', 'linux', 'source']);
 
-      const linuxRes = await fetch(`${baseUrl}/api/download/package/linux`);
-      expect(linuxRes.status).toBe(200);
-      expect(linuxRes.headers.get('content-disposition')).toContain('CodeForge-Setup-1.0.0-Linux.sh');
+      const sourceRes = await fetch(`${baseUrl}/api/download/package/source`);
+      expect(sourceRes.status).toBe(200);
+      expect(sourceRes.headers.get('content-disposition')).toContain('CodeForge-1.0.0-source.tar.gz');
 
       const checksumRes = await fetch(`${baseUrl}/api/download/package/checksums`);
       expect(checksumRes.status).toBe(200);
@@ -511,6 +506,7 @@ describe('Desktop Download Packages & Endpoints', () => {
       const invalidRes = await fetch(`${baseUrl}/api/download/package/unknown-os`);
       expect(invalidRes.status).toBe(404);
     } finally {
+      server.closeAllConnections();
       await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve())),
       );

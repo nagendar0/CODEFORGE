@@ -218,4 +218,6 @@ export interface DownloadPackageDescriptor {
   sizeBytes: number;
   sha256: string;
   launchSteps: string[];
+  installMode?: 'app' | 'archive';
+  directBinaryUrl?: string;
 }

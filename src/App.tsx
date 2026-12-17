@@ -15,6 +15,7 @@ import { InputPanel } from './components/InputPanel/InputPanel';
 import { LandingPage } from './components/Landing/LandingPage';
 import { LanguageSelector } from './components/LanguageSelector/LanguageSelector';
 import { OutputPanel } from './components/OutputPanel/OutputPanel';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsModal } from './components/Settings/SettingsModal';
 import { SnippetDrawer } from './components/SnippetManager/SnippetDrawer';
 import { TimerBar } from './components/Timer/TimerBar';
@@ -70,8 +71,13 @@ export default function App() {
   const isDesktopApp = ideBridge.isDesktop();
   const [viewMode, setViewMode] = useState<'landing' | 'ide'>(() => {
     if (isDesktopApp) return 'ide';
-    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/ide')) {
-      return 'ide';
+    if (typeof window !== 'undefined') {
+      if (
+        window.matchMedia('(display-mode: standalone)').matches ||
+        window.location.pathname.startsWith('/ide')
+      ) {
+        return 'ide';
+      }
     }
     return 'landing';
   });
@@ -789,6 +795,8 @@ export default function App() {
             <span>Settings</span>
           </button>
 
+          {!isDesktopApp && <PWAInstallButton variant="header" label="Install App" />}
+
           {!isDesktopApp && (
             <button
               type="button"
@@ -796,7 +804,7 @@ export default function App() {
               className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium text-sky-400 hover:text-sky-300 hover:bg-[var(--cf-bg-elevated)] transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Download</span>
+              <span>Overview</span>
             </button>
           )}
 
