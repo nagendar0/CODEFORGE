@@ -211,6 +211,7 @@ export async function ensureSourceArchive(): Promise<{
       'metadata.json',
       'tsconfig.json',
       'vite.config.ts',
+      'public',
       'server.ts',
       'server',
       'src',
@@ -312,8 +313,8 @@ export async function getDownloadManifest(origin: string): Promise<DownloadPacka
       sizeBytes: macos.content.length,
       sha256: macos.sha256,
       launchSteps: [
-        'Run `chmod +x CodeForge-Setup-1.0.0-macOS.command` in Terminal.',
-        'Execute `./CodeForge-Setup-1.0.0-macOS.command` to compile and package CodeForge.app.',
+        'Run chmod +x CodeForge-Setup-1.0.0-macOS.command in Terminal.',
+        'Execute ./CodeForge-Setup-1.0.0-macOS.command to compile and package CodeForge.app.',
       ],
     },
     {
@@ -327,8 +328,8 @@ export async function getDownloadManifest(origin: string): Promise<DownloadPacka
       sizeBytes: linux.content.length,
       sha256: linux.sha256,
       launchSteps: [
-        'Run `chmod +x CodeForge-Setup-1.0.0-Linux.sh` in your terminal.',
-        'Execute `./CodeForge-Setup-1.0.0-Linux.sh` to build the AppImage and .deb packages.',
+        'Run chmod +x CodeForge-Setup-1.0.0-Linux.sh in your terminal.',
+        'Execute ./CodeForge-Setup-1.0.0-Linux.sh to build the AppImage and .deb packages.',
       ],
     },
     {
@@ -338,12 +339,12 @@ export async function getDownloadManifest(origin: string): Promise<DownloadPacka
       mimeType: 'application/gzip',
       version: APP_VERSION,
       formats: 'Complete Source Tarball (.tar.gz) · Web + Tauri 2 Desktop',
-      requirements: 'Any OS · Run `npm install && npm start` or `npm run tauri:build`',
+      requirements: 'Any OS · Run npm install && npm start or npm run tauri:build',
       sizeBytes: source.sizeBytes,
       sha256: source.sha256,
       launchSteps: [
-        'Extract with `tar -xzf CodeForge-1.0.0-source.tar.gz` into a new folder.',
-        'Run `npm install && npm start` for the local IDE or `npm run tauri:build` for desktop binaries.',
+        'Extract with tar -xzf CodeForge-1.0.0-source.tar.gz into a new folder.',
+        'Run npm install && npm start for the local IDE or npm run tauri:build for desktop binaries.',
       ],
     },
   ];

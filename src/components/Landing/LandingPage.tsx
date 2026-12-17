@@ -13,13 +13,17 @@ import {
 import { LANGUAGES } from '../../data/languages';
 import type { DownloadPackageDescriptor, DownloadTargetId } from '../../types/ide';
 
+import heroImg from '../../assets/images/hero_codeforge_workspace_1797487980768.jpg';
+import compilerImg from '../../assets/images/feature_native_compiler_1797487980352.jpg';
+import studioImg from '../../assets/images/feature_offline_studio_1797487980785.jpg';
+
 interface LandingPageProps {
   onLaunchIde: () => void;
 }
 
-const HERO_IMG = '/src/assets/images/hero_codeforge_workspace_1797487980768.jpg';
-const COMPILER_IMG = '/src/assets/images/feature_native_compiler_1797487980352.jpg';
-const STUDIO_IMG = '/src/assets/images/feature_offline_studio_1797487980785.jpg';
+const HERO_IMG = heroImg;
+const COMPILER_IMG = compilerImg;
+const STUDIO_IMG = studioImg;
 
 const FALLBACK_PACKAGES: DownloadPackageDescriptor[] = [
   {
@@ -342,7 +346,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                     onClick={onLaunchIde}
                     className="inline-flex items-center gap-2 px-4 py-3 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] hover:bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)] text-sm font-medium transition-colors whitespace-nowrap shrink-0"
                   >
-                    <Play className="w-3.5 h-3.5 text-sky-400 fill-current" />
+                    <Play className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 fill-current" />
                     <span>Open Web IDE</span>
                   </button>
                 </div>
@@ -351,7 +355,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                   C++ &amp; Python built-in · Local binary cache ·{' '}
                   <a
                     href="#downloads"
-                    className="text-sky-400 hover:underline underline-offset-4"
+                    className="text-sky-600 dark:text-sky-400 hover:underline underline-offset-4"
                   >
                     View all platforms &amp; SHA-256 checksums
                   </a>
@@ -436,7 +440,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                   executables by source hash. Changing custom stdin re-runs C++ binaries in ~10 ms
                   without recompiling.
                 </p>
-                <p className="text-xs font-mono tabular-nums text-sky-400">
+                <p className="text-xs font-mono tabular-nums text-sky-600 dark:text-sky-400">
                   Direct process spawn · Timeout guard · Isolated temp workdirs
                 </p>
               </div>
@@ -505,7 +509,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                   Zig, Java, or C# directly from the Runtimes panel, packaged inside a compact
                   Tauri 2 desktop binary.
                 </p>
-                <p className="text-xs font-mono tabular-nums text-sky-400">
+                <p className="text-xs font-mono tabular-nums text-sky-600 dark:text-sky-400">
                   Windows NSIS/MSI · macOS DMG · Linux AppImage/deb
                 </p>
               </div>
@@ -531,7 +535,11 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
               </h2>
               <p className="text-sm text-[var(--cf-text-muted)] mt-2">
                 Select your operating system to download the native installer script or pull the
-                complete portable source archive (`CodeForge-1.0.0-source.tar.gz`).
+                complete portable source archive (
+                <code className="font-mono text-xs text-[var(--cf-text-primary)]">
+                  CodeForge-1.0.0-source.tar.gz
+                </code>
+                ).
               </p>
             </div>
 
@@ -578,7 +586,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
               <div className="lg:col-span-7 space-y-5">
                 <div>
-                  <p className="text-xs font-medium text-sky-400">
+                  <p className="text-xs font-medium text-sky-600 dark:text-sky-400">
                     {activePackage.id === detectedOs
                       ? `Recommended for this device · Release ${activePackage.version}`
                       : `Release ${activePackage.version}`}
@@ -607,7 +615,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                   </div>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <span className="font-semibold text-[var(--cf-text-primary)] flex items-center gap-1">
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                       <span>SHA-256:</span>
                     </span>
                     <code className="font-mono text-[11px] break-all text-[var(--cf-text-muted)]">
@@ -622,7 +630,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                       >
                         {copiedHash ? (
                           <>
-                            <Check className="w-3 h-3 text-emerald-400" />
+                            <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
                             <span>Copied</span>
                           </>
                         ) : (
@@ -663,7 +671,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                 {downloadedId === activePackage.id && (
                   <p
                     role="status"
-                    className="text-xs font-medium text-emerald-400 flex items-center gap-1.5"
+                    className="text-xs font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5"
                   >
                     <Check className="w-4 h-4 shrink-0" />
                     <span>
@@ -674,7 +682,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                 )}
 
                 {downloadError && (
-                  <p role="alert" className="text-xs font-medium text-rose-400">
+                  <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
                     {downloadError}
                   </p>
                 )}
@@ -683,14 +691,14 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
               {/* Setup Instructions Panel */}
               <div className="lg:col-span-5 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] p-5 space-y-4">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cf-text-primary)]">
-                  <Terminal className="w-4 h-4 text-sky-400 shrink-0" />
+                  <Terminal className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
                   <span>Quick Setup Steps</span>
                 </div>
 
                 <ol className="space-y-3 text-xs text-[var(--cf-text-muted)] leading-relaxed">
                   {activePackage.launchSteps.map((step, idx) => (
                     <li key={step} className="flex gap-2.5">
-                      <span className="font-mono tabular-nums text-sky-400 shrink-0">
+                      <span className="font-mono tabular-nums text-sky-600 dark:text-sky-400 shrink-0">
                         0{idx + 1}.
                       </span>
                       <span>{step}</span>
@@ -703,7 +711,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                   <button
                     type="button"
                     onClick={onLaunchIde}
-                    className="inline-flex items-center gap-1 font-semibold text-sky-400 hover:underline underline-offset-4 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1 font-semibold text-sky-600 dark:text-sky-400 hover:underline underline-offset-4 whitespace-nowrap shrink-0"
                   >
                     <span>Open Web IDE</span>
                     <ArrowRight className="w-3.5 h-3.5" />
@@ -777,7 +785,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                         C++20 Fresh Run (with PCH)
                       </td>
                       <td className="py-3 px-4 text-right text-[var(--cf-text-muted)]">601 ms</td>
-                      <td className="py-3 px-4 text-right font-semibold text-emerald-400">
+                      <td className="py-3 px-4 text-right font-semibold text-emerald-600 dark:text-emerald-400">
                         609 ms
                       </td>
                     </tr>
@@ -786,21 +794,27 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
                         C++20 Repeat Run (Cached Binary)
                       </td>
                       <td className="py-3 px-4 text-right text-[var(--cf-text-muted)]">0 ms</td>
-                      <td className="py-3 px-4 text-right font-semibold text-emerald-400">10 ms</td>
+                      <td className="py-3 px-4 text-right font-semibold text-emerald-600 dark:text-emerald-400">
+                        10 ms
+                      </td>
                     </tr>
                     <tr>
                       <td className="py-3 px-4 font-sans text-[var(--cf-text-primary)]">
                         C++ Step-by-Step Debug (1-Pass)
                       </td>
                       <td className="py-3 px-4 text-right text-[var(--cf-text-muted)]">645 ms</td>
-                      <td className="py-3 px-4 text-right font-semibold text-sky-400">657 ms</td>
+                      <td className="py-3 px-4 text-right font-semibold text-sky-600 dark:text-sky-400">
+                        657 ms
+                      </td>
                     </tr>
                     <tr>
                       <td className="py-3 px-4 font-sans text-[var(--cf-text-primary)]">
                         Python 3 Script Run
                       </td>
                       <td className="py-3 px-4 text-right text-[var(--cf-text-muted)]">0 ms</td>
-                      <td className="py-3 px-4 text-right font-semibold text-emerald-400">21 ms</td>
+                      <td className="py-3 px-4 text-right font-semibold text-emerald-600 dark:text-emerald-400">
+                        21 ms
+                      </td>
                     </tr>
                   </tbody>
                 </table>
@@ -905,7 +919,7 @@ export function LandingPage({ onLaunchIde }: LandingPageProps) {
             <button
               type="button"
               onClick={onLaunchIde}
-              className="font-medium text-sky-400 hover:underline underline-offset-4"
+              className="font-medium text-sky-600 dark:text-sky-400 hover:underline underline-offset-4"
             >
               Open Web IDE
             </button>

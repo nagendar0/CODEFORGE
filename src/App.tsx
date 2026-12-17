@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpCircle, CheckCircle2, Code2, FolderCode, Settings, Terminal, X } from 'lucide-react';
+import {
+  ArrowUpCircle,
+  CheckCircle2,
+  Code2,
+  Download,
+  FolderCode,
+  Settings,
+  Terminal,
+  X,
+} from 'lucide-react';
 import { CodeEditorPane } from './components/Editor/CodeEditorPane';
 import { FontSelector } from './components/FontSelector/FontSelector';
 import { InputPanel } from './components/InputPanel/InputPanel';
+import { LandingPage } from './components/Landing/LandingPage';
 import { LanguageSelector } from './components/LanguageSelector/LanguageSelector';
 import { OutputPanel } from './components/OutputPanel/OutputPanel';
 import { SettingsModal } from './components/Settings/SettingsModal';
@@ -57,6 +67,14 @@ function createTab(index: number, languageId: string, overrides?: Partial<Editor
 }
 
 export default function App() {
+  const isDesktopApp = ideBridge.isDesktop();
+  const [viewMode, setViewMode] = useState<'landing' | 'ide'>(() => {
+    if (isDesktopApp) return 'ide';
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/ide')) {
+      return 'ide';
+    }
+    return 'landing';
+  });
   const [settings, setSettings] = useState<AppSettings>(FALLBACK_SETTINGS);
   const [tabs, setTabs] = useState<EditorTab[]>(() => [
     createTab(1, 'cpp', { id: 'tab-initial-1' }),
@@ -142,6 +160,30 @@ export default function App() {
       root.classList.add('theme-high-contrast');
     }
   }, [settings.theme]);
+
+  useEffect(() => {
+    if (isDesktopApp) return;
+    const onPopState = () => {
+      setViewMode(window.location.pathname.startsWith('/ide') ? 'ide' : 'landing');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [isDesktopApp]);
+
+  const openIdeView = useCallback(() => {
+    setViewMode('ide');
+    if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/ide')) {
+      window.history.pushState(null, '', '/ide');
+    }
+  }, []);
+
+  const openLandingView = useCallback(() => {
+    if (isDesktopApp) return;
+    setViewMode('landing');
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.pushState(null, '', '/');
+    }
+  }, [isDesktopApp]);
 
   // Initial offline bootstrap from local SQLite / runtime detector
   useEffect(() => {
@@ -679,17 +721,35 @@ export default function App() {
     />
   );
 
+  if (viewMode === 'landing') {
+    return <LandingPage onLaunchIde={openIdeView} />;
+  }
+
   return (
     <div className="flex flex-col h-screen w-screen overflow-hidden bg-[var(--cf-bg-app)] text-[var(--cf-text-primary)]">
       {/* Slim Top Workspace Header: Brand + Timer Bar + Font + Snippets + Runtimes + Settings */}
       <header className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-[var(--cf-border)] bg-[var(--cf-bg-panel)] shrink-0">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <Code2 className="w-4 h-4 text-sky-400 shrink-0" />
-            <span className="text-sm font-bold tracking-tight text-[var(--cf-text-primary)] whitespace-nowrap shrink-0">
-              CodeForge
-            </span>
-          </div>
+          {!isDesktopApp ? (
+            <button
+              type="button"
+              onClick={openLandingView}
+              title="Back to CodeForge Download & Overview Page"
+              className="flex items-center gap-2 min-w-0 hover:opacity-85 transition-opacity"
+            >
+              <Code2 className="w-4 h-4 text-sky-400 shrink-0" />
+              <span className="text-sm font-bold tracking-tight text-[var(--cf-text-primary)] whitespace-nowrap shrink-0">
+                CodeForge
+              </span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 min-w-0">
+              <Code2 className="w-4 h-4 text-sky-400 shrink-0" />
+              <span className="text-sm font-bold tracking-tight text-[var(--cf-text-primary)] whitespace-nowrap shrink-0">
+                CodeForge
+              </span>
+            </div>
+          )}
           <TimerBar />
         </div>
 
@@ -728,6 +788,17 @@ export default function App() {
             <Settings className="w-3.5 h-3.5" />
             <span>Settings</span>
           </button>
+
+          {!isDesktopApp && (
+            <button
+              type="button"
+              onClick={openLandingView}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium text-sky-400 hover:text-sky-300 hover:bg-[var(--cf-bg-elevated)] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download</span>
+            </button>
+          )}
 
           <button
             type="button"

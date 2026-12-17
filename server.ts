@@ -6,6 +6,12 @@ import { createServer as createViteServer } from 'vite';
 import { CodeForgeDatabase } from './server/db';
 import { prewarmCppBitsPch } from './server/cppPchCache';
 import { DebugEngine } from './server/debugEngine';
+import {
+  buildInstallerPayload,
+  ensureSourceArchive,
+  getDownloadManifest,
+  type DownloadTargetId,
+} from './server/downloadPackages';
 import { CODEFORGE_TEMP_ROOT, ExecutionEngine } from './server/executionEngine';
 import { RuntimeDetector } from './server/runtimeDetector';
 import { RuntimeInstaller } from './server/runtimeInstaller';
@@ -313,6 +319,79 @@ export function createApp(dbPath?: string) {
       feedUrl: overrideUrl,
     });
     res.json({ updateInfo });
+  });
+
+  // Desktop installer & source bundle downloads
+  const resolveRequestOrigin = (req: express.Request): string => {
+    const forwardedProto = req.headers['x-forwarded-proto'];
+    const rawProto = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+    const proto = rawProto?.split(',')[0]?.trim();
+    const safeProto = proto === 'https' || proto === 'http' ? proto : req.protocol || 'http';
+
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const rawHost = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost;
+    const host = rawHost?.split(',')[0]?.trim() || req.get('host') || `localhost:${PORT}`;
+    return `${safeProto}://${host}`;
+  };
+
+  app.get('/api/download/manifest', async (req, res) => {
+    try {
+      const packages = await getDownloadManifest(resolveRequestOrigin(req));
+      res.json({ packages });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to generate download manifest',
+      });
+    }
+  });
+
+  app.get('/api/download/package/:target', async (req, res) => {
+    try {
+      const rawTarget = req.params.target;
+      const origin = resolveRequestOrigin(req);
+
+      if (rawTarget === 'checksums') {
+        const packages = await getDownloadManifest(origin);
+        const lines = packages.map((pkg) => `${pkg.sha256}  ${pkg.filename}`).join('\n') + '\n';
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="CodeForge-1.0.0-SHA256SUMS.txt"');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.send(lines);
+        return;
+      }
+
+      if (rawTarget === 'source') {
+        const archive = await ensureSourceArchive();
+        res.setHeader('Content-Type', 'application/gzip');
+        res.setHeader('Content-Disposition', 'attachment; filename="CodeForge-1.0.0-source.tar.gz"');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.sendFile(archive.filePath);
+        return;
+      }
+
+      const validScriptTargets: ReadonlyArray<Exclude<DownloadTargetId, 'source'>> = [
+        'win',
+        'macos',
+        'linux',
+      ];
+      if (validScriptTargets.includes(rawTarget as Exclude<DownloadTargetId, 'source'>)) {
+        const payload = buildInstallerPayload(
+          rawTarget as Exclude<DownloadTargetId, 'source'>,
+          origin,
+        );
+        res.setHeader('Content-Type', payload.mimeType);
+        res.setHeader('Content-Disposition', `attachment; filename="${payload.filename}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.send(payload.content);
+        return;
+      }
+
+      res.status(404).json({ error: 'Unknown download target' });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to prepare download package',
+      });
+    }
   });
 
   return { app, db, detector, engine };
