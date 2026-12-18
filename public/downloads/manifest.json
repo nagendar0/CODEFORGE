@@ -3,13 +3,13 @@
     {
       "id": "win",
       "osLabel": "Windows 10 / 11 (x64)",
-      "filename": "CodeForge_1.0.0_x64-setup.exe",
+      "filename": "CodeForge_1.1.0_x64-setup.exe",
       "mimeType": "application/octet-stream",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "formats": "Standalone Desktop App (Creates Start Menu & Desktop Icon) · No Scripts",
       "requirements": "Windows 10 / 11 · Chrome or Edge (1-click install) · Native .exe via GitHub Release",
-      "sizeBytes": 2374124,
-      "sha256": "cba7a3dbf3a32d18ab6e8cf6022ad49c966e59e04a44e51a48f7764226176c0f",
+      "sizeBytes": 2716698,
+      "sha256": "817eaa9de26bf105106ed3430358b1b0eb7af995521d78ca9e8323fe5d4ac48e",
       "installMode": "app",
       "launchSteps": [
         "Click \"Install CodeForge App\" to install the IDE directly onto Windows with a Start Menu and Desktop icon (no script required).",
@@ -19,13 +19,13 @@
     {
       "id": "macos",
       "osLabel": "macOS 10.15+ (Apple Silicon & Intel)",
-      "filename": "CodeForge_1.0.0_universal.dmg",
+      "filename": "CodeForge_1.1.0_universal.dmg",
       "mimeType": "application/octet-stream",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "formats": "Standalone Desktop App (Creates Dock & Launchpad Icon) · No Scripts",
       "requirements": "macOS 10.15+ · Chrome, Edge, or Safari (Add to Dock) · Native .dmg via GitHub Release",
-      "sizeBytes": 2374124,
-      "sha256": "cba7a3dbf3a32d18ab6e8cf6022ad49c966e59e04a44e51a48f7764226176c0f",
+      "sizeBytes": 2716698,
+      "sha256": "817eaa9de26bf105106ed3430358b1b0eb7af995521d78ca9e8323fe5d4ac48e",
       "installMode": "app",
       "launchSteps": [
         "Click \"Install CodeForge App\" (or Safari File -> Add to Dock) to install the CodeForge IDE with a Dock icon.",
@@ -35,13 +35,13 @@
     {
       "id": "linux",
       "osLabel": "Linux (Ubuntu, Debian, Fedora x64)",
-      "filename": "CodeForge_1.0.0_amd64.AppImage",
+      "filename": "CodeForge_1.1.0_amd64.AppImage",
       "mimeType": "application/octet-stream",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "formats": "Standalone Desktop App (Creates App Launcher Icon) · No Scripts",
       "requirements": "x86_64 Linux · Chromium / Chrome / Edge · Native AppImage/.deb via GitHub Release",
-      "sizeBytes": 2374124,
-      "sha256": "cba7a3dbf3a32d18ab6e8cf6022ad49c966e59e04a44e51a48f7764226176c0f",
+      "sizeBytes": 2716698,
+      "sha256": "817eaa9de26bf105106ed3430358b1b0eb7af995521d78ca9e8323fe5d4ac48e",
       "installMode": "app",
       "launchSteps": [
         "Click \"Install CodeForge App\" to add the CodeForge icon directly to your Desktop and Applications menu.",
@@ -51,16 +51,16 @@
     {
       "id": "source",
       "osLabel": "Portable Complete Archive",
-      "filename": "CodeForge-1.0.0-source.tar.gz",
+      "filename": "CodeForge-1.1.0-source.tar.gz",
       "mimeType": "application/gzip",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "formats": "Complete IDE + Tauri 2 Source Bundle (.tar.gz)",
       "requirements": "Any OS · Node 20+ (or Rust + Tauri 2 to compile native .exe/.dmg/.deb)",
-      "sizeBytes": 2374124,
-      "sha256": "cba7a3dbf3a32d18ab6e8cf6022ad49c966e59e04a44e51a48f7764226176c0f",
+      "sizeBytes": 2716698,
+      "sha256": "817eaa9de26bf105106ed3430358b1b0eb7af995521d78ca9e8323fe5d4ac48e",
       "installMode": "archive",
       "launchSteps": [
-        "Extract CodeForge-1.0.0-source.tar.gz into any folder.",
+        "Extract CodeForge-1.1.0-source.tar.gz into any folder.",
         "Run npm install && npm start to launch locally or npm run tauri:build for native binaries."
       ]
     }

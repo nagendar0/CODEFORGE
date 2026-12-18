@@ -1,5 +1,13 @@
 import JSCPP from 'JSCPP';
 import { LANGUAGES } from '../data/languages';
+import {
+  CPP_STDLIB_EXTRA_GLOBAL_KEYS,
+  formatCppStlTypeName,
+  formatCppStlValue,
+  installCppStlIncludes,
+  preprocessCppWithStl,
+  type StlTypeSpec,
+} from './cppStlSupport';
 import type {
   DebugStep,
   DebugTraceResult,
@@ -278,30 +286,20 @@ declare global {
   }
 }
 
-let jscppIncludesReady = false;
+let activeCppStlSpecs: Map<string, StlTypeSpec> | null = null;
+
 function ensureJscppIncludes(): void {
-  if (jscppIncludesReady) return;
-  jscppIncludesReady = true;
-  const inc = JSCPP.includes;
-  const coreNames = ['iostream', 'cstdio', 'cmath', 'cstring', 'cstdlib', 'cctype', 'iomanip'];
-  inc.bits_stdcpp = {
-    load(rt: unknown) {
-      for (const name of coreNames) {
-        inc[name]?.load(rt);
-      }
-    },
-  };
+  installCppStlIncludes(
+    JSCPP as unknown as { includes: Record<string, { load: (rt: unknown) => void }> },
+    () => activeCppStlSpecs,
+  );
 }
 
-function preprocessCppForBrowser(code: string): string {
-  return code
-    .replace(/^(\s*#include)\s*</gm, '$1 <')
-    .replace(/<bits\/stdc\+\+\.h>/g, '<bits_stdcpp>')
-    .replace(/(\b(?!sizeof\b)[A-Za-z_][A-Za-z0-9_]*\s*)\(\s*void\s*\)/g, '$1()')
-    .replace(/(s?scanf\s*\(\s*")([^"]*)(")/g, (_m, prefix: string, fmt: string, suffix: string) => {
-      return prefix + fmt.replace(/%\d+([diuoxXfFeEgGcsp])/g, '%$1') + suffix;
-    })
-    .replace(/\bstd::(cout|cin|endl|fixed|setprecision|setw|setfill)\b/g, '$1');
+function preprocessCppForBrowser(code: string): {
+  code: string;
+  specs: Map<string, StlTypeSpec>;
+} {
+  return preprocessCppWithStl(code);
 }
 
 let skulptLoadPromise: Promise<SkulptGlobal> | null = null;
@@ -554,6 +552,7 @@ const JSCPP_STDLIB_GLOBAL_KEYS = new Set([
   'setw',
   'setfill',
   'main',
+  ...CPP_STDLIB_EXTRA_GLOBAL_KEYS,
 ]);
 
 function isValidJscppValue(val: unknown): val is JscppRuntimeValue & { t: unknown; v: unknown } {
@@ -624,6 +623,12 @@ function formatJscppValueSafely(
     }
 
     if (typeof val.t === 'object' && rt.isClassType?.(val)) {
+      const stlFormatted = formatCppStlValue(
+        val,
+        (inner, d) => formatJscppValueSafely(rt, inner, d),
+        depth,
+      );
+      if (stlFormatted !== null) return stlFormatted;
       return '<object>';
     }
 
@@ -664,6 +669,7 @@ function readJscppVariablesSafely(
 
     for (const name of Object.keys(vars)) {
       if (usedNames.has(name)) continue;
+      if (name.startsWith('__cf_')) continue;
       if (scopeIndex === 0 && JSCPP_STDLIB_GLOBAL_KEYS.has(name)) continue;
 
       const rawVal = vars[name];
@@ -677,7 +683,7 @@ function readJscppVariablesSafely(
       let typeStr = 'auto';
       try {
         if (typeof rt.makeTypeString === 'function') {
-          typeStr = rt.makeTypeString(rawVal.t) || 'auto';
+          typeStr = formatCppStlTypeName(rt.makeTypeString(rawVal.t) || 'auto');
         }
       } catch {
         typeStr = 'auto';
@@ -706,10 +712,11 @@ export async function executeInBrowser(request: ExecutionRequest): Promise<Execu
     ensureJscppIncludes();
     let stdout = '';
     let inputConsumed = false;
-    const preparedCode = preprocessCppForBrowser(request.code);
+    const prepared = preprocessCppForBrowser(request.code);
+    activeCppStlSpecs = prepared.specs;
 
     try {
-      const exitCode = JSCPP.run(preparedCode, request.stdin ?? '', {
+      const exitCode = JSCPP.run(prepared.code, request.stdin ?? '', {
         maxTimeout: timeoutMs,
         unsigned_overflow: 'warn',
         stdio: {
@@ -761,6 +768,8 @@ export async function executeInBrowser(request: ExecutionRequest): Promise<Execu
           ? `Execution timed out after ${timeoutMs} ms.`
           : msg,
       };
+    } finally {
+      activeCppStlSpecs = null;
     }
   }
 
@@ -851,8 +860,10 @@ export async function debugInBrowser(request: ExecutionRequest): Promise<DebugTr
     ensureJscppIncludes();
     let stdout = '';
     let inputConsumed = false;
-    const preparedCode = preprocessCppForBrowser(request.code);
+    const prepared = preprocessCppForBrowser(request.code);
+    const preparedCode = prepared.code;
     const fnRanges = extractCppFunctionRanges(preparedCode);
+    activeCppStlSpecs = prepared.specs;
 
     try {
       const dbg = JSCPP.run(preparedCode, request.stdin ?? '', {
@@ -1014,6 +1025,8 @@ export async function debugInBrowser(request: ExecutionRequest): Promise<DebugTr
         runtimeUsed: request.languageId === 'cpp' ? 'Built-in C++' : 'Built-in C',
         errorMessage: msg,
       };
+    } finally {
+      activeCppStlSpecs = null;
     }
   }
 

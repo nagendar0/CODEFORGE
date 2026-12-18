@@ -1099,3 +1099,398 @@ describe('Offline Debugger Upgrades, Watch Evaluator, Test Cases & Templates', (
     }
   });
 });
+
+describe('Browser C++ STL Support (set, vector, map, string, algorithm, range-for)', () => {
+  it('executes set<char>, unordered_set, classic for, and range-based for cleanly in browser', async () => {
+    const { executeInBrowser, debugInBrowser } = await import('../src/utils/browserRuntime');
+
+    const userSetCode = [
+      '#include <iostream>',
+      '#include <set>',
+      '#include <string>',
+      'using namespace std;',
+      '',
+      'int main() {',
+      '    string word = "banana";',
+      '    int number = 0;',
+      '    set<char> b;',
+      '',
+      '    for(int i = 0; i < (int)word.size(); i++) {',
+      '        b.insert(word[i]);',
+      '    }',
+      '    number = b.size();',
+      '    cout << "count=" << number << " has_a=" << (b.find(\'a\') != b.end()) << " chars=";',
+      '    for (char c : b) {',
+      '        cout << c;',
+      '    }',
+      '    cout << endl;',
+      '    return 0;',
+      '}',
+    ].join('\n');
+
+    const runRes = await executeInBrowser({
+      jobId: 'stl-set-char-run',
+      languageId: 'cpp',
+      code: userSetCode,
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(runRes.status).toBe('succeeded');
+    expect(runRes.compileOutput).toBe('');
+    expect(runRes.stdout.trim()).toBe('count=3 has_a=1 chars=abn');
+
+    // Step debugger preserves 1:1 line numbers and displays readable set<char> variables
+    const dbgRes = await debugInBrowser({
+      jobId: 'stl-set-char-dbg',
+      languageId: 'cpp',
+      code: userSetCode,
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(dbgRes.status).toBe('succeeded');
+    expect(dbgRes.stdout.trim()).toBe('count=3 has_a=1 chars=abn');
+    const setVarStep = dbgRes.steps.find((s) =>
+      s.locals.some(
+        (v) => v.name === 'b' && v.type === 'set<char>' && v.value.includes("'a'") && v.value.includes("'n'"),
+      ),
+    );
+    expect(setVarStep).toBeDefined();
+    expect(setVarStep?.locals.some((v) => v.name.startsWith('__cf_'))).toBe(false);
+    // Line numbers stay within 1..userSetCode.split('\n').length
+    const maxLine = userSetCode.split('\n').length;
+    expect(dbgRes.steps.every((s) => s.line >= 1 && s.line <= maxLine)).toBe(true);
+  });
+
+  it('supports vector, 2D vector, map, pair, stack, queue, priority_queue, sort, reverse, and std:: prefixes', async () => {
+    const { executeInBrowser } = await import('../src/utils/browserRuntime');
+
+    const stlCode = [
+      '#include <bits/stdc++.h>',
+      'using namespace std;',
+      '',
+      'int main() {',
+      '    ios::sync_with_stdio(false);',
+      '    cin.tie(nullptr);',
+      '',
+      '    vector<int> v = {5, 1, 4, 2, 3};',
+      '    sort(v.begin(), v.end());',
+      '    reverse(v.begin(), v.end());',
+      '    cout << "v0=" << v[0] << ",v4=" << v.back() << ";";',
+      '',
+      '    vector<vector<int>> grid(2, vector<int>(3, 7));',
+      '    grid[1][2] = 99;',
+      '    cout << "g=" << grid[0][0] << "," << grid[1][2] << ";";',
+      '',
+      '    std::map<char, int> freq;',
+      '    string s = "aabbc";',
+      '    for (auto ch : s) freq[ch]++;',
+      '    cout << "fa=" << freq[\'a\'] << ",fc=" << freq[\'c\'] << ";";',
+      '',
+      '    pair<int, string> p(42, "ok");',
+      '    cout << "p=" << p.first << ":" << p.second << ";";',
+      '',
+      '    priority_queue<int, vector<int>, greater<int>> minpq;',
+      '    minpq.push(30);',
+      '    minpq.push(10);',
+      '    minpq.push(20);',
+      '    cout << "pq=" << minpq.top() << ";";',
+      '',
+      '    stack<int> st;',
+      '    st.push(8);',
+      '    st.push(16);',
+      '    cout << "st=" << st.top() << ";";',
+      '',
+      '    queue<int> q;',
+      '    q.push(11);',
+      '    q.push(22);',
+      '    cout << "q=" << q.front() << endl;',
+      '    return 0;',
+      '}',
+    ].join('\n');
+
+    const res = await executeInBrowser({
+      jobId: 'stl-combo-run',
+      languageId: 'cpp',
+      code: stlCode,
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(res.status).toBe('succeeded');
+    expect(res.errorMessage).toBeNull();
+    expect(res.stdout.trim()).toBe('v0=5,v4=1;g=7,99;fa=2,fc=1;p=42:ok;pq=10;st=16;q=11');
+  });
+
+  it('supports ::iterator, it->first/second, rbegin/rend, string helper params, and BFS adjacency vectors', async () => {
+    const { executeInBrowser, debugInBrowser } = await import('../src/utils/browserRuntime');
+
+    const advancedCode = [
+      '#include <bits/stdc++.h>',
+      'using namespace std;',
+      '',
+      'bool hasUnique(string s) {',
+      '    set<char> seen;',
+      '    for (int i = 0; i < (int)s.size(); i++) {',
+      '        if (seen.count(s[i])) return false;',
+      '        seen.insert(s[i]);',
+      '    }',
+      '    return true;',
+      '}',
+      '',
+      'int main() {',
+      '    set<char> sc;',
+      '    sc.insert(\'b\');',
+      '    sc.insert(\'a\');',
+      '    for (set<char>::iterator it = sc.begin(); it != sc.end(); it++) cout << *it;',
+      '    cout << "|";',
+      '',
+      '    map<char, int> mp;',
+      '    mp[\'y\'] = 2;',
+      '    mp[\'x\'] = 1;',
+      '    for (map<char, int>::const_iterator it = mp.begin(); it != mp.end(); ++it) {',
+      '        cout << it->first << it->second;',
+      '    }',
+      '    cout << "|";',
+      '',
+      '    vector<int> rv = {1, 3, 2};',
+      '    sort(rv.rbegin(), rv.rend());',
+      '    for (int x : rv) cout << x;',
+      '    cout << "|";',
+      '',
+      '    cout << hasUnique("abc") << hasUnique("aba") << "|";',
+      '',
+      '    int n = 4;',
+      '    vector<vector<int>> adj(n);',
+      '    adj[0].push_back(1);',
+      '    adj[0].push_back(2);',
+      '    adj[1].push_back(3);',
+      '    vector<int> vis(n, 0);',
+      '    queue<int> q;',
+      '    q.push(0);',
+      '    vis[0] = 1;',
+      '    while (!q.empty()) {',
+      '        int u = q.front();',
+      '        q.pop();',
+      '        cout << u;',
+      '        for (int v : adj[u]) {',
+      '            if (!vis[v]) {',
+      '                vis[v] = 1;',
+      '                q.push(v);',
+      '            }',
+      '        }',
+      '    }',
+      '    return 0;',
+      '}',
+    ].join('\n');
+
+    const runRes = await executeInBrowser({
+      jobId: 'stl-advanced-run',
+      languageId: 'cpp',
+      code: advancedCode,
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(runRes.status).toBe('succeeded');
+    expect(runRes.errorMessage).toBeNull();
+    expect(runRes.stdout).toBe('ab|x1y2|321|10|0123');
+
+    const dbgRes = await debugInBrowser({
+      jobId: 'stl-advanced-dbg',
+      languageId: 'cpp',
+      code: advancedCode,
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(dbgRes.status).toBe('succeeded');
+    expect(dbgRes.errorMessage).toBeNull();
+    expect(dbgRes.stdout).toBe('ab|x1y2|321|10|0123');
+    expect(dbgRes.steps.length).toBeGreaterThan(10);
+  });
+});
+
+describe('Browser C++ Full Datatype & Language Extension Support (Offline)', () => {
+  it('supports fixed-width integers, 64-bit long long, unsigned wrap casts, floats, chars, and bools', async () => {
+    const { executeInBrowser } = await import('../src/utils/browserRuntime');
+    const code = [
+      '#include <iostream>',
+      '#include <cstdint>',
+      '#include <iomanip>',
+      'using namespace std;',
+      'int main() {',
+      '  int64_t a = 10000000000LL;',
+      '  uint64_t b = 20000000000ULL;',
+      '  int32_t c = -42;',
+      '  uint16_t d = 65000;',
+      '  uint8_t e = 200;',
+      '  unsigned long long wrap = (unsigned long long)(-1);',
+      '  long long x;',
+      '  cin >> x;',
+      '  long long shift = 1LL << 40;',
+      '  float fl = 1.5f;',
+      '  long double ld = 2.5;',
+      '  bool ok = true;',
+      '  cout << a << " " << b << " " << c << " " << d << " " << (int)e << " " << (wrap > 1000000000000ULL) << " " << (x + shift) << " " << ok << " " << fixed << setprecision(1) << (fl + ld) << endl;',
+      '  return 0;',
+      '}',
+    ].join('\n');
+
+    const res = await executeInBrowser({
+      jobId: 'cpp-ext-primitives',
+      languageId: 'cpp',
+      code,
+      stdin: '1234567890123',
+      timeoutMs: 5000,
+    });
+    expect(res.status).toBe('succeeded');
+    expect(res.errorMessage).toBeNull();
+    expect(res.stdout.trim()).toBe('10000000000 20000000000 -42 65000 200 1 2334079517899 1 4.0');
+  });
+
+  it('supports enums, enum class, typedef/using aliases, #define/#ifdef macros, and multi-dim C arrays', async () => {
+    const { executeInBrowser } = await import('../src/utils/browserRuntime');
+    const code = [
+      '#include <iostream>',
+      '#include <vector>',
+      'using namespace std;',
+      '#define SQ(x) ((x) * (x))',
+      '#ifdef SQ',
+      '#define ACTIVE 1',
+      '#else',
+      '#define ACTIVE 0',
+      '#endif',
+      'enum Color { RED = 1, GREEN, BLUE = 5 };',
+      'enum class Status { OK = 200, ERR = 500 };',
+      'typedef long long ll;',
+      'using vi = vector<int>;',
+      'int main() {',
+      '  ll n = 5;',
+      '  vi v = {1, 2, 3};',
+      '  Color c = GREEN;',
+      '  Status s = Status::OK;',
+      '  int cube[2][2][2] = {{{1, 2}, {3, 4}}, {{5, 6}, {7, 8}}};',
+      '  int dp[3][3] = {0};',
+      '  cout << SQ(n) << " " << ACTIVE << " " << c << " " << (int)s << " " << v.size() << " " << cube[1][1][1] << " " << dp[2][2] << endl;',
+      '  return 0;',
+      '}',
+    ].join('\n');
+
+    const res = await executeInBrowser({
+      jobId: 'cpp-ext-macros-arrays',
+      languageId: 'cpp',
+      code,
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(res.status).toBe('succeeded');
+    expect(res.errorMessage).toBeNull();
+    expect(res.stdout.trim()).toBe('25 1 2 200 3 8 0');
+  });
+
+  it('supports structs/classes with constructors & methods, pointers, references, new/delete, lambdas, and braced args', async () => {
+    const { executeInBrowser } = await import('../src/utils/browserRuntime');
+    const code = [
+      '#include <iostream>',
+      '#include <vector>',
+      '#include <algorithm>',
+      '#include <utility>',
+      'using namespace std;',
+      'struct Item {',
+      '  int id;',
+      '  string name;',
+      '  Item() : id(0), name("none") {}',
+      '  Item(int i, string n) : id(i), name(n) {}',
+      '  string label() { return name + "#" + to_string(id); }',
+      '  void bump(int d) { id += d; }',
+      '};',
+      'void addTen(int& x) { x += 10; }',
+      'int main() {',
+      '  Item a(3, "pen");',
+      '  Item b;',
+      '  vector<Item> items;',
+      '  items.push_back(a);',
+      '  items[0].bump(2);',
+      '  int* p = new int(42);',
+      '  int* arr = new int[2];',
+      '  arr[0] = 4; arr[1] = 6;',
+      '  int v = 5;',
+      '  addTen(v);',
+      '  vector<pair<int, string>> vp;',
+      '  vp.push_back(make_pair(2, "b"));',
+      '  vp.push_back({1, "a"});',
+      '  sort(vp.begin(), vp.end());',
+      '  vector<int> nums = {1, 4, 2, 3};',
+      '  sort(nums.begin(), nums.end(), [](int x, int y) { return x > y; });',
+      '  for (int& n : nums) n += 1;',
+      '  cout << a.label() << "|" << b.id << "|" << items[0].label() << "|" << *p + arr[1] << "|" << v << "|" << vp[0].second << "|" << nums[0] << endl;',
+      '  delete p;',
+      '  delete[] arr;',
+      '  return 0;',
+      '}',
+    ].join('\n');
+
+    const res = await executeInBrowser({
+      jobId: 'cpp-ext-structs-lambdas',
+      languageId: 'cpp',
+      code,
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(res.status).toBe('succeeded');
+    expect(res.errorMessage).toBeNull();
+    expect(res.stdout.trim()).toBe('pen#3|0|pen#5|48|15|a|5');
+  });
+
+  it('supports std::array, std::bitset, std::tuple, structured bindings, and stringstream with clean debug locals', async () => {
+    const { executeInBrowser, debugInBrowser } = await import('../src/utils/browserRuntime');
+    const code = [
+      '#include <iostream>',
+      '#include <array>',
+      '#include <bitset>',
+      '#include <tuple>',
+      '#include <sstream>',
+      'using namespace std;',
+      'int main() {',
+      '  array<int, 3> arr = {10, 20, 30};',
+      '  bitset<4> bs(string("1010"));',
+      '  bs.flip(0);',
+      '  tuple<int, string, double> t = make_tuple(7, string("hi"), 2.5);',
+      '  auto [id, tag, score] = t;',
+      '  stringstream ss("10 20 30");',
+      '  int x, sum = 0;',
+      '  while (ss >> x) sum += x;',
+      '  stringstream csv("a,b,c");',
+      '  string part, joined = "";',
+      '  while (getline(csv, part, \',\')) joined += part;',
+      '  cout << arr[1] << " " << bs.to_string() << " " << get<0>(t) << " " << id << " " << tag << " " << score << " " << sum << " " << joined << endl;',
+      '  return 0;',
+      '}',
+    ].join('\n');
+
+    const runRes = await executeInBrowser({
+      jobId: 'cpp-ext-tuple-ss-run',
+      languageId: 'cpp',
+      code,
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(runRes.status).toBe('succeeded');
+    expect(runRes.errorMessage).toBeNull();
+    expect(runRes.stdout.trim()).toBe('20 1011 7 7 hi 2.5 60 abc');
+
+    const dbgRes = await debugInBrowser({
+      jobId: 'cpp-ext-tuple-ss-dbg',
+      languageId: 'cpp',
+      code,
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(dbgRes.status).toBe('succeeded');
+    expect(dbgRes.errorMessage).toBeNull();
+    expect(dbgRes.stdout.trim()).toBe('20 1011 7 7 hi 2.5 60 abc');
+    const lastStep = dbgRes.steps[dbgRes.steps.length - 1];
+    expect(lastStep?.locals.some((v) => v.name === 't' && v.type === 'tuple<int, string, double>')).toBe(true);
+    expect(lastStep?.locals.some((v) => v.name === 'bs' && v.type === 'bitset<4>' && v.value === '1011')).toBe(true);
+    expect(lastStep?.locals.some((v) => v.name.startsWith('__cf_'))).toBe(false);
+    const lineCount = code.split('\n').length;
+    expect(dbgRes.steps.every((s) => s.line >= 1 && s.line <= lineCount)).toBe(true);
+  });
+});
