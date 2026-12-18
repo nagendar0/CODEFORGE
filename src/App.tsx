@@ -21,6 +21,7 @@ import { SnippetDrawer } from './components/SnippetManager/SnippetDrawer';
 import { TimerBar } from './components/Timer/TimerBar';
 import { BottomToolbar } from './components/Toolbar/BottomToolbar';
 import { LANGUAGE_MAP, LANGUAGES } from './data/languages';
+import type { SnippetTemplate } from './data/snippetTemplates';
 import { isRunningAsInstalledApp, usePWAInstall } from './hooks/usePWAInstall';
 import { ideBridge, isBackendUnavailableError } from './services/bridge';
 import {
@@ -38,6 +39,7 @@ import {
   triggerBrowserDirectDownload,
 } from './utils/runtimeDirectDownloads';
 import { isRuntimeActive } from './utils/runtimeStatus';
+import { doesOutputMatchExpected } from './utils/testCases';
 import type {
   AppSettings,
   AppUpdateCheckResult,
@@ -50,6 +52,8 @@ import type {
   SnippetBackupPayload,
   SnippetFolder,
   SystemStorageInfo,
+  TestCaseItem,
+  TestCaseRunResult,
 } from './types/ide';
 
 const FALLBACK_SETTINGS: AppSettings = {
@@ -63,12 +67,31 @@ const FALLBACK_SETTINGS: AppSettings = {
   defaultLanguage: 'cpp',
   defaultTimeoutMs: 10000,
   customPaths: {},
+  customStarterCode: {},
   snippetStoragePath: '',
 };
 
 const DRAFT_STORAGE_KEY = 'codeforge_local_draft_v1';
 const TABS_STORAGE_KEY = 'codeforge_workspace_tabs_v2';
 const SETTINGS_STORAGE_KEY = 'codeforge_app_settings_v1';
+const WATCH_EXPRESSIONS_STORAGE_KEY = 'codeforge_watch_exprs_v1';
+
+function loadWatchExpressions(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(WATCH_EXPRESSIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .slice(0, 16);
+    }
+  } catch {
+    // ignore invalid storage
+  }
+  return [];
+}
 
 function loadCachedSettings(): AppSettings {
   if (typeof window === 'undefined') return FALLBACK_SETTINGS;
@@ -82,6 +105,12 @@ function loadCachedSettings(): AppSettings {
       customPaths: {
         ...FALLBACK_SETTINGS.customPaths,
         ...(parsed.customPaths && typeof parsed.customPaths === 'object' ? parsed.customPaths : {}),
+      },
+      customStarterCode: {
+        ...FALLBACK_SETTINGS.customStarterCode,
+        ...(parsed.customStarterCode && typeof parsed.customStarterCode === 'object'
+          ? parsed.customStarterCode
+          : {}),
       },
     };
   } catch {
@@ -97,17 +126,50 @@ function persistCachedSettings(next: AppSettings): void {
   }
 }
 
-function createTab(index: number, languageId: string, overrides?: Partial<EditorTab>): EditorTab {
+function getStarterCodeForLanguage(
+  languageId: string,
+  settingsObj?: Pick<AppSettings, 'customStarterCode'>,
+): string {
+  const custom = settingsObj?.customStarterCode?.[languageId];
+  if (typeof custom === 'string' && custom.length > 0) {
+    return custom;
+  }
+  return (LANGUAGE_MAP[languageId] ?? LANGUAGE_MAP.cpp).starterCode;
+}
+
+function buildDefaultTestCases(languageId: string): TestCaseItem[] {
   const lang = LANGUAGE_MAP[languageId] ?? LANGUAGE_MAP.cpp;
+  return [
+    {
+      id: 'case-1',
+      name: 'Case 1',
+      stdin: lang.sampleInput,
+      expectedOutput: '',
+    },
+  ];
+}
+
+function createTab(
+  index: number,
+  languageId: string,
+  overrides?: Partial<EditorTab>,
+  customStarterCode?: Record<string, string>,
+): EditorTab {
+  const lang = LANGUAGE_MAP[languageId] ?? LANGUAGE_MAP.cpp;
+  const starter = getStarterCodeForLanguage(lang.id, { customStarterCode });
   return {
     id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     index,
     languageId: lang.id,
-    code: lang.starterCode,
+    code: starter,
     stdin: lang.sampleInput,
-    savedCodeSnapshot: lang.starterCode,
+    savedCodeSnapshot: starter,
     activeSnippetId: null,
     result: null,
+    breakpoints: [],
+    inputMode: 'stdin',
+    testCases: buildDefaultTestCases(lang.id),
+    testCaseResults: [],
     ...overrides,
   };
 }
@@ -124,10 +186,13 @@ export default function App() {
     return 'landing';
   });
   const [settings, setSettings] = useState<AppSettings>(() => loadCachedSettings());
-  const [tabs, setTabs] = useState<EditorTab[]>(() => [
-    createTab(1, 'cpp', { id: 'tab-initial-1' }),
-  ]);
+  const [tabs, setTabs] = useState<EditorTab[]>(() => {
+    const cached = loadCachedSettings();
+    return [createTab(1, 'cpp', { id: 'tab-initial-1' }, cached.customStarterCode)];
+  });
   const [activeTabId, setActiveTabId] = useState<string>('tab-initial-1');
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
 
   const [runtimes, setRuntimes] = useState<Record<string, RuntimeStatus>>({});
   const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking');
@@ -139,9 +204,11 @@ export default function App() {
   const [systemInfo, setSystemInfo] = useState<SystemStorageInfo | null>(null);
 
   const [isRunning, setIsRunning] = useState(false);
+  const [isRunningCases, setIsRunningCases] = useState(false);
   const [isDebugging, setIsDebugging] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [debugStepByTab, setDebugStepByTab] = useState<Record<string, number>>({});
+  const [watchExpressions, setWatchExpressions] = useState<string[]>(() => loadWatchExpressions());
   const [isDebugPlaying, setIsDebugPlaying] = useState(false);
   const [debugSpeedMs, setDebugSpeedMs] = useState(450);
   const [installingLanguageId, setInstallingLanguageId] = useState<string | null>(null);
@@ -153,6 +220,14 @@ export default function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressState | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WATCH_EXPRESSIONS_STORAGE_KEY, JSON.stringify(watchExpressions));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [watchExpressions]);
 
   // Layout & Panels
   const [isFullscreenEditor, setIsFullscreenEditor] = useState(false);
@@ -343,6 +418,21 @@ export default function App() {
                     ? t.savedCodeSnapshot
                     : LANGUAGE_MAP[t.languageId].starterCode,
                 activeSnippetId: t.activeSnippetId ?? null,
+                breakpoints: Array.isArray(t.breakpoints)
+                  ? t.breakpoints.filter((b): b is number => typeof b === 'number' && b > 0)
+                  : [],
+                inputMode: t.inputMode === 'testcases' ? 'testcases' : 'stdin',
+                testCases:
+                  Array.isArray(t.testCases) && t.testCases.length > 0
+                    ? t.testCases.map((tc, idx) => ({
+                        id: tc.id || `case-${idx + 1}`,
+                        name: tc.name || `Case ${idx + 1}`,
+                        stdin: typeof tc.stdin === 'string' ? tc.stdin : '',
+                        expectedOutput:
+                          typeof tc.expectedOutput === 'string' ? tc.expectedOutput : '',
+                      }))
+                    : buildDefaultTestCases(t.languageId),
+                testCaseResults: [],
                 result: null,
               }),
             );
@@ -401,7 +491,12 @@ export default function App() {
 
       if (!restoredFromStorage) {
         const defLang = LANGUAGE_MAP[loadedSettings.defaultLanguage] ?? LANGUAGE_MAP.cpp;
-        const fresh = createTab(1, defLang.id, { id: 'tab-initial-1' });
+        const fresh = createTab(
+          1,
+          defLang.id,
+          { id: 'tab-initial-1' },
+          loadedSettings.customStarterCode,
+        );
         setTabs([fresh]);
         setActiveTabId(fresh.id);
       }
@@ -542,7 +637,12 @@ export default function App() {
     try {
       const current = latestTabsPayloadRef.current;
       const serializableTabs = current.tabs.map(
-        ({ result: _ignoredResult, debugTrace: _ignoredDebug, ...rest }) => rest,
+        ({
+          result: _ignoredResult,
+          debugTrace: _ignoredDebug,
+          testCaseResults: _ignoredCaseResults,
+          ...rest
+        }) => rest,
       );
       localStorage.setItem(
         TABS_STORAGE_KEY,
@@ -606,12 +706,13 @@ export default function App() {
   ]);
 
   const handleAddTab = useCallback(() => {
+    setIsDebugPlaying(false);
     const nextIndex = tabs.reduce((max, t) => Math.max(max, t.index), 0) + 1;
     const defaultLangId = LANGUAGE_MAP[settings.defaultLanguage] ? settings.defaultLanguage : 'cpp';
-    const nextTab = createTab(nextIndex, defaultLangId);
+    const nextTab = createTab(nextIndex, defaultLangId, undefined, settings.customStarterCode);
     setTabs((prev) => [...prev, nextTab]);
     setActiveTabId(nextTab.id);
-  }, [tabs, settings.defaultLanguage]);
+  }, [tabs, settings.defaultLanguage, settings.customStarterCode]);
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
@@ -636,15 +737,20 @@ export default function App() {
       if (lang.id === 'python') {
         prewarmBrowserRuntimes({ includePython: true });
       }
+      const starter = getStarterCodeForLanguage(lang.id, settings);
       const targetTabId = activeTab.id;
       updateTabById(targetTabId, (t) => ({
         ...t,
         languageId: lang.id,
         activeSnippetId: null,
-        code: lang.starterCode,
+        code: starter,
         stdin: lang.sampleInput,
-        savedCodeSnapshot: lang.starterCode,
+        savedCodeSnapshot: starter,
         result: null,
+        debugTrace: null,
+        breakpoints: [],
+        testCases: buildDefaultTestCases(lang.id),
+        testCaseResults: [],
       }));
       try {
         const recents = await ideBridge.recordRecentLanguage(lang.id);
@@ -653,7 +759,7 @@ export default function App() {
         // non-fatal
       }
     },
-    [activeTab.id, updateTabById],
+    [activeTab.id, settings, updateTabById],
   );
 
   const activeDebugTrace = activeTab.debugTrace ?? null;
@@ -755,11 +861,241 @@ export default function App() {
 
   const handleExitDebug = useCallback(() => {
     setIsDebugPlaying(false);
-    updateTabById(activeTab.id, (t) => ({ ...t, debugTrace: null }));
-  }, [activeTab.id, updateTabById]);
+    updateTabById(activeTabIdRef.current, (t) => ({ ...t, debugTrace: null }));
+  }, [updateTabById]);
+
+  const handleToggleBreakpoint = useCallback(
+    (line: number) => {
+      updateTabById(activeTabIdRef.current, (t) => {
+        const existing = t.breakpoints ?? [];
+        const next = existing.includes(line)
+          ? existing.filter((b) => b !== line)
+          : [...existing, line].sort((a, b) => a - b);
+        return { ...t, breakpoints: next };
+      });
+    },
+    [updateTabById],
+  );
+
+  const handleClearBreakpoints = useCallback(() => {
+    updateTabById(activeTabIdRef.current, (t) => ({ ...t, breakpoints: [] }));
+  }, [updateTabById]);
+
+  const handleJumpNextBreakpoint = useCallback(() => {
+    if (!activeDebugTrace || activeDebugTrace.steps.length === 0) return;
+    const bps = new Set(activeTab.breakpoints ?? []);
+    if (bps.size === 0) return;
+    const steps = activeDebugTrace.steps;
+    let foundIdx = -1;
+    for (let i = activeDebugStepIndex + 1; i < steps.length; i++) {
+      if (bps.has(steps[i].line)) {
+        foundIdx = i;
+        break;
+      }
+    }
+    if (foundIdx === -1) {
+      for (let i = 0; i <= activeDebugStepIndex; i++) {
+        if (bps.has(steps[i].line)) {
+          foundIdx = i;
+          break;
+        }
+      }
+    }
+    if (foundIdx !== -1) {
+      setIsDebugPlaying(false);
+      setDebugStepByTab((prev) => ({ ...prev, [activeTab.id]: foundIdx }));
+    }
+  }, [activeDebugTrace, activeTab.breakpoints, activeTab.id, activeDebugStepIndex]);
+
+  const handleAddWatch = useCallback((expr: string) => {
+    const clean = expr.trim();
+    if (!clean) return;
+    setWatchExpressions((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+  }, []);
+
+  const handleRemoveWatch = useCallback((expr: string) => {
+    setWatchExpressions((prev) => prev.filter((item) => item !== expr));
+  }, []);
+
+  const handleChangeInputMode = useCallback(
+    (mode: 'stdin' | 'testcases') => {
+      updateTabById(activeTabIdRef.current, (t) => ({
+        ...t,
+        inputMode: mode,
+        testCases:
+          t.testCases && t.testCases.length > 0
+            ? t.testCases
+            : buildDefaultTestCases(t.languageId),
+      }));
+    },
+    [updateTabById],
+  );
+
+  const handleAddTestCase = useCallback(() => {
+    updateTabById(activeTabIdRef.current, (t) => {
+      const existing = t.testCases ?? [];
+      const nextNum = existing.length + 1;
+      const newCase: TestCaseItem = {
+        id: `case-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `Case ${nextNum}`,
+        stdin: '',
+        expectedOutput: '',
+      };
+      return {
+        ...t,
+        inputMode: 'testcases',
+        testCases: [...existing, newCase],
+      };
+    });
+  }, [updateTabById]);
+
+  const handleDuplicateTestCase = useCallback(
+    (caseId: string) => {
+      updateTabById(activeTabIdRef.current, (t) => {
+        const existing = t.testCases ?? [];
+        const target = existing.find((c) => c.id === caseId);
+        if (!target) return t;
+        const copy: TestCaseItem = {
+          ...target,
+          id: `case-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: `${target.name} (Copy)`,
+        };
+        return { ...t, testCases: [...existing, copy] };
+      });
+    },
+    [updateTabById],
+  );
+
+  const handleUpdateTestCase = useCallback(
+    (caseId: string, patch: Partial<TestCaseItem>) => {
+      updateTabById(activeTabIdRef.current, (t) => ({
+        ...t,
+        testCases: (t.testCases ?? []).map((c) => (c.id === caseId ? { ...c, ...patch } : c)),
+      }));
+    },
+    [updateTabById],
+  );
+
+  const handleDeleteTestCase = useCallback(
+    (caseId: string) => {
+      updateTabById(activeTabIdRef.current, (t) => {
+        const existing = t.testCases ?? [];
+        if (existing.length <= 1) return t;
+        return {
+          ...t,
+          testCases: existing.filter((c) => c.id !== caseId),
+          testCaseResults: (t.testCaseResults ?? []).filter((r) => r.caseId !== caseId),
+        };
+      });
+    },
+    [updateTabById],
+  );
+
+  const handleRunTestCases = useCallback(async () => {
+    if (isRunning || isRunningCases || isDebugging) return;
+    const cases = activeTab.testCases ?? [];
+    if (cases.length === 0) return;
+
+    const targetTabId = activeTab.id;
+    setIsRunning(true);
+    setIsRunningCases(true);
+    setIsDebugPlaying(false);
+    setOutputCollapsed(false);
+    updateTabById(targetTabId, (t) => ({ ...t, debugTrace: null, testCaseResults: [] }));
+
+    const collected: TestCaseRunResult[] = [];
+    let lastExecResult: ExecutionResult | null = null;
+
+    try {
+      for (const tc of cases) {
+        const jobId = `tc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        setActiveJobId(jobId);
+        const execResult = await ideBridge.executeProgram({
+          jobId,
+          languageId: activeLanguage.id,
+          code,
+          stdin: tc.stdin,
+          timeoutMs: settings.defaultTimeoutMs,
+          customCompilerPath: settings.customPaths[activeLanguage.id],
+        });
+        lastExecResult = execResult;
+        const passed =
+          execResult.status === 'succeeded' &&
+          doesOutputMatchExpected(execResult.stdout, tc.expectedOutput);
+        collected.push({
+          caseId: tc.id,
+          status: execResult.status,
+          passed,
+          stdout: execResult.stdout,
+          stderr: execResult.stderr,
+          compileOutput: execResult.compileOutput,
+          durationMs: execResult.durationMs,
+          errorMessage: execResult.errorMessage,
+        });
+        updateTabById(targetTabId, (t) => ({
+          ...t,
+          testCaseResults: [...collected],
+          result: execResult,
+        }));
+        if (execResult.status === 'compile_error' || execResult.status === 'terminated') {
+          break;
+        }
+      }
+      setBackendMode(ideBridge.getBackendMode());
+      setBackendStatus('online');
+      setBackendError(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Test case execution failed.';
+      const backendDown = isBackendUnavailableError(err);
+      if (backendDown) {
+        setBackendMode(ideBridge.getBackendMode());
+        setBackendStatus('offline');
+        setBackendError(msg);
+      }
+      if (!lastExecResult) {
+        updateTabById(targetTabId, (t) => ({
+          ...t,
+          result: {
+            jobId: `tc-err-${Date.now()}`,
+            languageId: activeLanguage.id,
+            status: 'runtime_error',
+            phase: backendDown ? 'validation' : 'run',
+            stdout: '',
+            stderr: backendDown ? '' : msg,
+            compileOutput: '',
+            exitCode: null,
+            durationMs: 0,
+            compileDurationMs: 0,
+            truncated: false,
+            runtimeUsed: null,
+            errorMessage: msg,
+          },
+        }));
+      }
+    } finally {
+      setIsRunning(false);
+      setIsRunningCases(false);
+      setActiveJobId(null);
+    }
+  }, [
+    isRunning,
+    isRunningCases,
+    isDebugging,
+    activeTab.id,
+    activeTab.testCases,
+    activeLanguage.id,
+    code,
+    settings.defaultTimeoutMs,
+    settings.customPaths,
+    updateTabById,
+  ]);
 
   const handleRun = useCallback(async () => {
     if (isRunning || isDebugging) return;
+    if (activeTab.inputMode === 'testcases' && (activeTab.testCases?.length ?? 0) > 0) {
+      await handleRunTestCases();
+      return;
+    }
     const targetTabId = activeTab.id;
     const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setIsRunning(true);
@@ -836,6 +1172,9 @@ export default function App() {
     isRunning,
     isDebugging,
     activeTab.id,
+    activeTab.inputMode,
+    activeTab.testCases,
+    handleRunTestCases,
     activeLanguage.id,
     code,
     stdin,
@@ -871,16 +1210,93 @@ export default function App() {
 
   const handleReset = useCallback(() => {
     setIsDebugPlaying(false);
+    const starter = getStarterCodeForLanguage(activeLanguage.id, settings);
     updateTabById(activeTab.id, (t) => ({
       ...t,
-      code: activeLanguage.starterCode,
+      code: starter,
       stdin: activeLanguage.sampleInput,
       activeSnippetId: null,
-      savedCodeSnapshot: activeLanguage.starterCode,
+      savedCodeSnapshot: starter,
       result: null,
       debugTrace: null,
+      testCaseResults: [],
     }));
-  }, [activeTab.id, activeLanguage, updateTabById]);
+  }, [activeTab.id, activeLanguage, settings, updateTabById]);
+
+  const handleSetCustomStarter = useCallback(
+    async (targetLangId: string, starterCode: string) => {
+      const nextSettings: AppSettings = {
+        ...settings,
+        customStarterCode: {
+          ...(settings.customStarterCode ?? {}),
+          [targetLangId]: starterCode,
+        },
+      };
+      setSettings(nextSettings);
+      persistCachedSettings(nextSettings);
+      try {
+        const saved = await ideBridge.saveSettings(nextSettings);
+        setSettings(saved);
+        persistCachedSettings(saved);
+      } catch {
+        // local cache already updated
+      }
+    },
+    [settings],
+  );
+
+  const handleResetCustomStarter = useCallback(
+    async (targetLangId: string) => {
+      const nextStarters = { ...(settings.customStarterCode ?? {}) };
+      delete nextStarters[targetLangId];
+      const nextSettings: AppSettings = {
+        ...settings,
+        customStarterCode: nextStarters,
+      };
+      setSettings(nextSettings);
+      persistCachedSettings(nextSettings);
+      try {
+        const saved = await ideBridge.saveSettings(nextSettings);
+        setSettings(saved);
+        persistCachedSettings(saved);
+      } catch {
+        // local cache already updated
+      }
+    },
+    [settings],
+  );
+
+  const handleOpenTemplate = useCallback(
+    (tpl: SnippetTemplate) => {
+      const nextIndex = tabs.reduce((max, t) => Math.max(max, t.index), 0) + 1;
+      const tplTab = createTab(
+        nextIndex,
+        tpl.languageId,
+        {
+          code: tpl.code,
+          stdin: tpl.stdin,
+          savedCodeSnapshot: tpl.code,
+          activeSnippetId: null,
+          inputMode: tpl.expectedOutput ? 'testcases' : 'stdin',
+          testCases: [
+            {
+              id: 'case-1',
+              name: 'Sample Case',
+              stdin: tpl.stdin,
+              expectedOutput: tpl.expectedOutput,
+            },
+          ],
+          testCaseResults: [],
+          result: null,
+        },
+        settings.customStarterCode,
+      );
+      setTabs((prev) => [...prev, tplTab]);
+      setActiveTabId(tplTab.id);
+      setSnippetsOpen(false);
+    },
+    [tabs, settings.customStarterCode],
+  );
 
   const handleSelectFontFamily = useCallback(
     async (fontId: string) => {
@@ -1191,32 +1607,131 @@ export default function App() {
     window.addEventListener('mouseup', onUp);
   };
 
-  const languageSelectorElement = (
-    <LanguageSelector
-      selectedLanguageId={languageId}
-      runtimes={runtimes}
-      backendStatus={backendStatus}
-      recentLanguageIds={recentLanguageIds}
-      onSelect={handleSelectLanguage}
-    />
+  const handleOpenSnippets = useCallback(() => setSnippetsOpen(true), []);
+  const handleSelectTab = useCallback((id: string) => {
+    setIsDebugPlaying(false);
+    setActiveTabId(id);
+  }, []);
+  const handleAddTabAction = useCallback(() => {
+    handleAddTab();
+  }, [handleAddTab]);
+  const handleCodeChange = useCallback(
+    (val: string) => {
+      setIsDebugPlaying(false);
+      updateTabById(activeTabIdRef.current, (t) => ({ ...t, code: val, debugTrace: null }));
+    },
+    [updateTabById],
+  );
+  const handleStdinChange = useCallback(
+    (val: string) => {
+      updateTabById(activeTabIdRef.current, (t) => ({ ...t, stdin: val }));
+    },
+    [updateTabById],
+  );
+  const handleStdinClear = useCallback(() => {
+    updateTabById(activeTabIdRef.current, (t) => ({ ...t, stdin: '' }));
+  }, [updateTabById]);
+  const handleOutputClear = useCallback(() => {
+    updateTabById(activeTabIdRef.current, (t) => ({
+      ...t,
+      result: null,
+      testCaseResults: [],
+    }));
+  }, [updateTabById]);
+  const handleToggleFullscreen = useCallback(() => setIsFullscreenEditor((v) => !v), []);
+  const handleToggleInputCollapse = useCallback(() => setInputCollapsed((c) => !c), []);
+  const handleToggleOutputCollapse = useCallback(() => setOutputCollapsed((c) => !c), []);
+  const handleCursorChange = useCallback(
+    (line: number, column: number) => setCursor({ line, column }),
+    [],
+  );
+  const handleStepFirst = useCallback(() => {
+    setIsDebugPlaying(false);
+    setDebugStepByTab((prev) => ({ ...prev, [activeTabIdRef.current]: 0 }));
+  }, []);
+  const handleStepBackward = useCallback(() => {
+    setIsDebugPlaying(false);
+    setDebugStepByTab((prev) => ({
+      ...prev,
+      [activeTabIdRef.current]: Math.max(0, (prev[activeTabIdRef.current] ?? 0) - 1),
+    }));
+  }, []);
+  const handleStepForward = useCallback(() => {
+    setIsDebugPlaying(false);
+    const maxIdx = Math.max(0, (activeDebugTrace?.steps.length ?? 1) - 1);
+    setDebugStepByTab((prev) => ({
+      ...prev,
+      [activeTabIdRef.current]: Math.min(maxIdx, (prev[activeTabIdRef.current] ?? 0) + 1),
+    }));
+  }, [activeDebugTrace]);
+  const handleStepLast = useCallback(() => {
+    setIsDebugPlaying(false);
+    const maxIdx = Math.max(0, (activeDebugTrace?.steps.length ?? 1) - 1);
+    setDebugStepByTab((prev) => ({ ...prev, [activeTabIdRef.current]: maxIdx }));
+  }, [activeDebugTrace]);
+  const handleToggleDebugPlay = useCallback(() => {
+    if (!activeDebugTrace || activeDebugTrace.steps.length === 0) return;
+    const maxIdx = activeDebugTrace.steps.length - 1;
+    if (!isDebugPlaying && activeDebugStepIndex >= maxIdx) {
+      setDebugStepByTab((prev) => ({ ...prev, [activeTabIdRef.current]: 0 }));
+    }
+    setIsDebugPlaying((p) => !p);
+  }, [activeDebugTrace, isDebugPlaying, activeDebugStepIndex]);
+  const handleChangeDebugSpeed = useCallback((ms: number) => setDebugSpeedMs(ms), []);
+  const handleSelectDebugStep = useCallback((stepIdx: number) => {
+    setIsDebugPlaying(false);
+    setDebugStepByTab((prev) => ({ ...prev, [activeTabIdRef.current]: stepIdx }));
+  }, []);
+  const handleRetryBackend = useCallback(() => {
+    void loadBackendData(true);
+  }, [loadBackendData]);
+
+  const languageSelectorElement = useMemo(
+    () => (
+      <LanguageSelector
+        selectedLanguageId={languageId}
+        runtimes={runtimes}
+        backendStatus={backendStatus}
+        recentLanguageIds={recentLanguageIds}
+        onSelect={handleSelectLanguage}
+      />
+    ),
+    [languageId, runtimes, backendStatus, recentLanguageIds, handleSelectLanguage],
   );
 
-  const bottomToolbarElement = (
-    <BottomToolbar
-      language={activeLanguage}
-      runtime={runtimes[activeLanguage.id]}
-      backendStatus={backendStatus}
-      isRunning={isRunning}
-      isDebugging={isDebugging}
-      isDebugActive={Boolean(activeDebugTrace)}
-      result={result}
-      cursor={cursor}
-      onRun={handleRun}
-      onDebug={handleDebug}
-      onStop={handleStop}
-      onSaveSnippet={() => setSnippetsOpen(true)}
-      onOpenRuntimes={openRuntimesModal}
-    />
+  const bottomToolbarElement = useMemo(
+    () => (
+      <BottomToolbar
+        language={activeLanguage}
+        runtime={runtimes[activeLanguage.id]}
+        backendStatus={backendStatus}
+        isRunning={isRunning}
+        isDebugging={isDebugging}
+        isDebugActive={Boolean(activeDebugTrace)}
+        result={result}
+        cursor={cursor}
+        onRun={handleRun}
+        onDebug={handleDebug}
+        onStop={handleStop}
+        onSaveSnippet={handleOpenSnippets}
+        onOpenRuntimes={openRuntimesModal}
+      />
+    ),
+    [
+      activeLanguage,
+      runtimes,
+      backendStatus,
+      isRunning,
+      isDebugging,
+      activeDebugTrace,
+      result,
+      cursor,
+      handleRun,
+      handleDebug,
+      handleStop,
+      handleOpenSnippets,
+      openRuntimesModal,
+    ],
   );
 
   if (!isInstalledApp && viewMode === 'landing') {
@@ -1471,61 +1986,26 @@ export default function App() {
             debugStepIndex={activeDebugStepIndex}
             isDebugPlaying={isDebugPlaying}
             debugSpeedMs={debugSpeedMs}
-            onSelectTab={(id) => {
-              setIsDebugPlaying(false);
-              setActiveTabId(id);
-            }}
-            onAddTab={() => {
-              setIsDebugPlaying(false);
-              handleAddTab();
-            }}
+            breakpoints={activeTab.breakpoints ?? []}
+            onToggleBreakpoint={handleToggleBreakpoint}
+            onJumpNextBreakpoint={handleJumpNextBreakpoint}
+            onClearBreakpoints={handleClearBreakpoints}
+            onSelectTab={handleSelectTab}
+            onAddTab={handleAddTabAction}
             onCloseTab={handleCloseTab}
-            onChange={(val) => {
-              setIsDebugPlaying(false);
-              updateTabById(activeTab.id, (t) => ({ ...t, code: val, debugTrace: null }));
-            }}
+            onChange={handleCodeChange}
             onSave={handleSaveShortcut}
             onReset={handleReset}
-            onToggleFullscreen={() => setIsFullscreenEditor((v) => !v)}
-            onCursorChange={(line, column) => setCursor({ line, column })}
+            onToggleFullscreen={handleToggleFullscreen}
+            onCursorChange={handleCursorChange}
             onRunShortcut={handleRun}
-            onStepFirst={() => {
-              setIsDebugPlaying(false);
-              setDebugStepByTab((prev) => ({ ...prev, [activeTab.id]: 0 }));
-            }}
-            onStepBackward={() => {
-              setIsDebugPlaying(false);
-              setDebugStepByTab((prev) => ({
-                ...prev,
-                [activeTab.id]: Math.max(0, (prev[activeTab.id] ?? 0) - 1),
-              }));
-            }}
-            onStepForward={() => {
-              setIsDebugPlaying(false);
-              const maxIdx = Math.max(0, (activeDebugTrace?.steps.length ?? 1) - 1);
-              setDebugStepByTab((prev) => ({
-                ...prev,
-                [activeTab.id]: Math.min(maxIdx, (prev[activeTab.id] ?? 0) + 1),
-              }));
-            }}
-            onStepLast={() => {
-              setIsDebugPlaying(false);
-              const maxIdx = Math.max(0, (activeDebugTrace?.steps.length ?? 1) - 1);
-              setDebugStepByTab((prev) => ({ ...prev, [activeTab.id]: maxIdx }));
-            }}
-            onToggleDebugPlay={() => {
-              if (!activeDebugTrace || activeDebugTrace.steps.length === 0) return;
-              const maxIdx = activeDebugTrace.steps.length - 1;
-              if (!isDebugPlaying && activeDebugStepIndex >= maxIdx) {
-                setDebugStepByTab((prev) => ({ ...prev, [activeTab.id]: 0 }));
-              }
-              setIsDebugPlaying((p) => !p);
-            }}
-            onChangeDebugSpeed={(ms) => setDebugSpeedMs(ms)}
-            onSelectDebugStep={(stepIdx) => {
-              setIsDebugPlaying(false);
-              setDebugStepByTab((prev) => ({ ...prev, [activeTab.id]: stepIdx }));
-            }}
+            onStepFirst={handleStepFirst}
+            onStepBackward={handleStepBackward}
+            onStepForward={handleStepForward}
+            onStepLast={handleStepLast}
+            onToggleDebugPlay={handleToggleDebugPlay}
+            onChangeDebugSpeed={handleChangeDebugSpeed}
+            onSelectDebugStep={handleSelectDebugStep}
             onExitDebug={handleExitDebug}
           />
         </section>
@@ -1569,9 +2049,19 @@ export default function App() {
                 stdin={stdin}
                 sampleInput={activeLanguage.sampleInput}
                 collapsed={inputCollapsed}
-                onToggleCollapse={() => setInputCollapsed((c) => !c)}
-                onChange={(val) => updateTabById(activeTab.id, (t) => ({ ...t, stdin: val }))}
-                onClear={() => updateTabById(activeTab.id, (t) => ({ ...t, stdin: '' }))}
+                inputMode={activeTab.inputMode ?? 'stdin'}
+                testCases={activeTab.testCases ?? []}
+                testCaseResults={activeTab.testCaseResults ?? []}
+                isRunningCases={isRunningCases}
+                onToggleCollapse={handleToggleInputCollapse}
+                onChange={handleStdinChange}
+                onClear={handleStdinClear}
+                onChangeInputMode={handleChangeInputMode}
+                onAddTestCase={handleAddTestCase}
+                onDuplicateTestCase={handleDuplicateTestCase}
+                onUpdateTestCase={handleUpdateTestCase}
+                onDeleteTestCase={handleDeleteTestCase}
+                onRunTestCases={handleRunTestCases}
               />
             </div>
 
@@ -1592,7 +2082,6 @@ export default function App() {
             <div className={outputCollapsed ? 'shrink-0' : 'flex-1 min-h-0'}>
               <OutputPanel
                 language={activeLanguage}
-                code={code}
                 isRunning={isRunning}
                 isDebugging={isDebugging}
                 debugTrace={activeDebugTrace}
@@ -1606,19 +2095,25 @@ export default function App() {
                       : 'offline'
                     : backendStatus
                 }
-                backendError={backendError}
                 isInstallingRuntime={installingLanguageId === activeLanguage.id}
                 installResult={installResults[activeLanguage.id]}
                 runtimeProgress={
                   runtimeProgress?.languageId === activeLanguage.id ? runtimeProgress : null
                 }
                 collapsed={outputCollapsed}
-                onToggleCollapse={() => setOutputCollapsed((c) => !c)}
-                onClear={() => updateTabById(activeTab.id, (t) => ({ ...t, result: null }))}
+                watchExpressions={watchExpressions}
+                onAddWatch={handleAddWatch}
+                onRemoveWatch={handleRemoveWatch}
+                inputMode={activeTab.inputMode ?? 'stdin'}
+                testCases={activeTab.testCases ?? []}
+                testCaseResults={activeTab.testCaseResults ?? []}
+                isRunningCases={isRunningCases}
+                onToggleCollapse={handleToggleOutputCollapse}
+                onClear={handleOutputClear}
                 onExitDebug={handleExitDebug}
                 onInstallRuntime={handleInstallRuntime}
                 onOpenRuntimes={openRuntimesModal}
-                onRetryBackend={() => void loadBackendData(true)}
+                onRetryBackend={handleRetryBackend}
               />
             </div>
           </section>
@@ -1634,7 +2129,11 @@ export default function App() {
         currentCode={code}
         currentStdin={stdin}
         currentLanguageId={languageId}
+        customStarterCode={settings.customStarterCode}
         onClose={() => setSnippetsOpen(false)}
+        onOpenTemplate={handleOpenTemplate}
+        onSetCustomStarter={handleSetCustomStarter}
+        onResetCustomStarter={handleResetCustomStarter}
         onOpenSnippet={async (snippet) => {
           const existingTab = tabs.find((t) => t.activeSnippetId === snippet.id);
           if (existingTab) {

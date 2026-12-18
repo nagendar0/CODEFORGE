@@ -1,18 +1,22 @@
-import { useMemo, useRef, useState } from 'react';
+import { memo, useMemo, useRef, useState } from 'react';
 import {
   ArchiveRestore,
+  BookOpen,
   Copy,
   Download,
   FolderPlus,
   History,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { LANGUAGE_MAP, LANGUAGES } from '../../data/languages';
+import { SNIPPET_TEMPLATES, type SnippetTemplate } from '../../data/snippetTemplates';
 import type { Snippet, SnippetBackupPayload, SnippetFolder } from '../../types/ide';
 
 interface SnippetDrawerProps {
@@ -23,8 +27,12 @@ interface SnippetDrawerProps {
   currentCode: string;
   currentStdin: string;
   currentLanguageId: string;
+  customStarterCode?: Record<string, string>;
   onClose: () => void;
   onOpenSnippet: (snippet: Snippet) => void;
+  onOpenTemplate?: (template: SnippetTemplate) => void;
+  onSetCustomStarter?: (languageId: string, code: string) => Promise<void>;
+  onResetCustomStarter?: (languageId: string) => Promise<void>;
   onCreateSnippet: (input: {
     title: string;
     languageId: string;
@@ -59,7 +67,7 @@ interface SnippetDrawerProps {
   onImportSourceFile: (languageId: string, filename: string, content: string) => void;
 }
 
-export function SnippetDrawer({
+export const SnippetDrawer = memo(function SnippetDrawer({
   open,
   snippets,
   folders,
@@ -67,8 +75,12 @@ export function SnippetDrawer({
   currentCode,
   currentStdin,
   currentLanguageId,
+  customStarterCode = {},
   onClose,
   onOpenSnippet,
+  onOpenTemplate,
+  onSetCustomStarter,
+  onResetCustomStarter,
   onCreateSnippet,
   onUpdateSnippet,
   onDuplicateSnippet,
@@ -79,6 +91,8 @@ export function SnippetDrawer({
   onRestoreBackup,
   onImportSourceFile,
 }: SnippetDrawerProps) {
+  const [drawerMode, setDrawerMode] = useState<'library' | 'templates'>('library');
+  const [templateCategory, setTemplateCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [languageFilter, setLanguageFilter] = useState('all');
   const [folderFilter, setFolderFilter] = useState<string>('all');
@@ -123,6 +137,23 @@ export function SnippetDrawer({
       return haystack.includes(q);
     });
   }, [snippets, searchQuery, languageFilter, folderFilter]);
+
+  const filteredTemplates = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return SNIPPET_TEMPLATES.filter((tpl) => {
+      if (languageFilter !== 'all' && tpl.languageId !== languageFilter) return false;
+      if (templateCategory !== 'all' && tpl.category !== templateCategory) return false;
+      if (!q) return true;
+      const langName = LANGUAGE_MAP[tpl.languageId]?.name ?? tpl.languageId;
+      const haystack = [tpl.title, tpl.description, tpl.category, langName, tpl.languageId, ...tpl.tags]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [searchQuery, languageFilter, templateCategory]);
+
+  const hasCustomStarterForCurrent = Boolean(customStarterCode[currentLanguageId]);
+  const currentLanguageName = LANGUAGE_MAP[currentLanguageId]?.name ?? currentLanguageId;
 
   if (!open) return null;
 
@@ -250,18 +281,48 @@ export function SnippetDrawer({
         className="w-full max-w-2xl h-full bg-[var(--cf-bg-panel)] border-l border-[var(--cf-border)] flex flex-col shadow-2xl"
       >
         <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-[var(--cf-border)]">
-          <div>
-            <h2 className="text-base font-semibold text-[var(--cf-text-primary)]">
-              Local Snippet Library
-            </h2>
-            <p className="text-xs text-[var(--cf-text-muted)]">
-              Stored offline in SQLite · {snippets.length} snippets
-            </p>
+          <div className="flex items-center gap-3 min-w-0">
+            <div>
+              <h2 className="text-base font-semibold text-[var(--cf-text-primary)]">
+                Snippets &amp; Templates
+              </h2>
+              <p className="text-xs text-[var(--cf-text-muted)]">
+                {snippets.length} saved locally · {SNIPPET_TEMPLATES.length} templates
+              </p>
+            </div>
+            <div className="flex items-center rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] p-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setDrawerMode('library')}
+                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                  drawerMode === 'library'
+                    ? 'bg-sky-600 text-white'
+                    : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                }`}
+              >
+                My Snippets ({snippets.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setDrawerMode('templates')}
+                className={`flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                  drawerMode === 'templates'
+                    ? 'bg-sky-600 text-white'
+                    : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                }`}
+              >
+                <BookOpen className="w-3 h-3" />
+                <span>Templates ({SNIPPET_TEMPLATES.length})</span>
+              </button>
+            </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={openSaveNewForm}
+              onClick={() => {
+                setDrawerMode('library');
+                openSaveNewForm();
+              }}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -278,9 +339,9 @@ export function SnippetDrawer({
           </div>
         </div>
 
-        {/* Action & Backup strip */}
+        {/* Action, Custom Starter & Backup strip */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 border-b border-[var(--cf-border)] bg-[var(--cf-bg-app)]/50">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <input
               ref={importFileInputRef}
               type="file"
@@ -304,6 +365,36 @@ export function SnippetDrawer({
               <FolderPlus className="w-3.5 h-3.5" />
               <span>New Folder</span>
             </button>
+
+            {onSetCustomStarter && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await onSetCustomStarter(currentLanguageId, currentCode);
+                  setStatusMessage(`Saved current ${currentLanguageName} buffer as default starter code.`);
+                }}
+                title={`Use current editor code as default starter for ${currentLanguageName}`}
+                className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-sky-500/40 bg-sky-500/10 text-sky-400 hover:bg-sky-500/20"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Set {LANGUAGE_MAP[currentLanguageId]?.shortName ?? currentLanguageId} Starter</span>
+              </button>
+            )}
+
+            {hasCustomStarterForCurrent && onResetCustomStarter && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await onResetCustomStarter(currentLanguageId);
+                  setStatusMessage(`Restored built-in starter code for ${currentLanguageName}.`);
+                }}
+                title={`Reset ${currentLanguageName} starter to default`}
+                className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-amber-400 hover:bg-[var(--cf-bg-elevated)]"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Reset Starter</span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -515,23 +606,38 @@ export function SnippetDrawer({
               ))}
             </select>
 
-            <select
-              value={folderFilter}
-              onChange={(e) => setFolderFilter(e.target.value)}
-              aria-label="Filter snippets by folder"
-              className="px-2.5 py-1.5 text-xs rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-[var(--cf-text-primary)]"
-            >
-              <option value="all">All Folders</option>
-              <option value="unfiled">Unfiled</option>
-              {folders.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.name}
-                </option>
-              ))}
-            </select>
+            {drawerMode === 'library' ? (
+              <select
+                value={folderFilter}
+                onChange={(e) => setFolderFilter(e.target.value)}
+                aria-label="Filter snippets by folder"
+                className="px-2.5 py-1.5 text-xs rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-[var(--cf-text-primary)]"
+              >
+                <option value="all">All Folders</option>
+                <option value="unfiled">Unfiled</option>
+                {folders.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <select
+                value={templateCategory}
+                onChange={(e) => setTemplateCategory(e.target.value)}
+                aria-label="Filter templates by category"
+                className="px-2.5 py-1.5 text-xs rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-[var(--cf-text-primary)]"
+              >
+                <option value="all">All Categories</option>
+                <option value="Competitive">Competitive</option>
+                <option value="Graphs">Graphs</option>
+                <option value="Search & DP">Search &amp; DP</option>
+                <option value="Starter">Starter</option>
+              </select>
+            )}
           </div>
 
-          {folders.length > 0 && (
+          {drawerMode === 'library' && folders.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               {folders.map((f) => (
                 <div
@@ -563,9 +669,74 @@ export function SnippetDrawer({
           )}
         </div>
 
-        {/* Snippet List */}
+        {/* Snippet List or Templates Catalog */}
         <div className="flex-1 overflow-y-auto divide-y divide-[var(--cf-border)]">
-          {recentSnippets.length > 0 && !searchQuery && languageFilter === 'all' && folderFilter === 'all' && (
+          {drawerMode === 'templates' ? (
+            filteredTemplates.length === 0 ? (
+              <div className="p-10 text-center text-sm text-[var(--cf-text-muted)]">
+                No templates match your current filter.
+              </div>
+            ) : (
+              filteredTemplates.map((tpl) => {
+                const lang = LANGUAGE_MAP[tpl.languageId];
+                return (
+                  <div
+                    key={tpl.id}
+                    className="p-4 hover:bg-[var(--cf-bg-elevated)]/40 transition-colors space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-[var(--cf-text-primary)]">
+                            {tpl.title}
+                          </span>
+                          <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-sky-500/30 bg-sky-500/10 text-sky-400">
+                            {tpl.category}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--cf-text-muted)] mt-1">
+                          <span className="font-mono text-sky-400">
+                            {lang?.name ?? tpl.languageId}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{tpl.tags.join(', ')}</span>
+                        </div>
+                        <p className="text-xs text-[var(--cf-text-muted)] mt-1.5">
+                          {tpl.description}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 shrink-0">
+                        {onSetCustomStarter && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onSetCustomStarter(tpl.languageId, tpl.code);
+                              setStatusMessage(
+                                `Set "${tpl.title}" as custom starter for ${lang?.name ?? tpl.languageId}.`,
+                              );
+                            }}
+                            className="px-2.5 py-1.5 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] hover:bg-[var(--cf-bg-elevated)] text-xs font-medium text-[var(--cf-text-primary)] whitespace-nowrap"
+                          >
+                            Use as Starter
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenTemplate?.(tpl)}
+                          className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold whitespace-nowrap"
+                        >
+                          Open in Tab
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )
+          ) : (
+            <>
+              {recentSnippets.length > 0 && !searchQuery && languageFilter === 'all' && folderFilter === 'all' && (
             <div className="p-4 bg-[var(--cf-bg-app)]/40">
               <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--cf-text-muted)] mb-2">
                 <History className="w-3.5 h-3.5" />
@@ -774,8 +945,10 @@ export function SnippetDrawer({
               );
             })
           )}
+            </>
+          )}
         </div>
       </div>
     </div>
   );
-}
+});

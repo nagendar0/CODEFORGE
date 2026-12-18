@@ -1,4 +1,4 @@
-import JSCPP, { type JSCPPDebuggerVariable } from 'JSCPP';
+import JSCPP from 'JSCPP';
 import { LANGUAGES } from '../data/languages';
 import type {
   DebugStep,
@@ -12,9 +12,26 @@ import type {
 const BROWSER_BUILTIN_LANGUAGES = new Set(['c', 'cpp', 'python']);
 const MAX_BROWSER_STEPS = 400;
 
+interface SkulptSuspensionFrame {
+  $lineno?: number;
+  $filename?: string;
+  $loc?: Record<string, unknown>;
+  $gbl?: Record<string, unknown>;
+  $tmps?: Record<string, unknown>;
+  $blk?: unknown;
+  child?: SkulptSuspensionFrame | null;
+  resume?: () => unknown;
+}
+
 interface SkulptGlobal {
   python3: unknown;
   builtinFiles?: { files?: Record<string, string> };
+  builtin?: {
+    func?: new (...args: unknown[]) => unknown;
+  };
+  ffi?: {
+    remapToJs?: (val: unknown) => unknown;
+  };
   configure: (opts: Record<string, unknown>) => void;
   importMainWithBody: (
     name: string,
@@ -23,10 +40,236 @@ interface SkulptGlobal {
     canSuspend: boolean,
   ) => unknown;
   misceval: {
-    asyncToPromise: (fn: () => unknown) => Promise<unknown>;
+    asyncToPromise: (
+      fn: () => unknown,
+      suspHandlers?: Record<string, (susp: SkulptSuspensionFrame) => Promise<unknown>>,
+    ) => Promise<unknown>;
+    objectRepr?: (val: unknown) => { v?: string } | string;
   };
   execLimit?: number;
   timeoutMsg?: () => string;
+}
+
+const PYTHON_SKIP_GLOBALS = new Set([
+  '__name__',
+  '__doc__',
+  '__package__',
+  '__loader__',
+  '__spec__',
+  '__file__',
+  '__cached__',
+  '__builtins__',
+  'sys',
+  'math',
+  'heapq',
+  'collections',
+  'itertools',
+  'functools',
+  'bisect',
+  're',
+  'random',
+  'json',
+  'string',
+]);
+
+function inferPythonFrameName(lines: string[], lineno: number, isModuleFrame: boolean): string {
+  if (isModuleFrame) return '<module>';
+  const zeroIdx = Math.min(Math.max(0, lineno - 1), lines.length - 1);
+  const currentLine = lines[zeroIdx] ?? '';
+  const curIndent = (currentLine.match(/^(\s*)/)?.[1].length ?? 0);
+
+  for (let idx = zeroIdx; idx >= 0; idx--) {
+    const raw = lines[idx];
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = raw.match(/^(\s*)/)?.[1].length ?? 0;
+    const defMatch = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
+    if (defMatch && (idx === zeroIdx || indent < curIndent || indent === 0)) {
+      return defMatch[1];
+    }
+    if (indent === 0 && !trimmed.startsWith('@') && !defMatch) {
+      break;
+    }
+  }
+  return 'function';
+}
+
+function formatPythonValueSafely(
+  Sk: SkulptGlobal,
+  val: unknown,
+): { value: string; type: string; skip?: boolean } {
+  if (val === null || val === undefined) {
+    return { value: 'None', type: 'NoneType' };
+  }
+  if (typeof val === 'object') {
+    const obj = val as {
+      tp$name?: string;
+      func_code?: unknown;
+      im_func?: unknown;
+      ob$type?: { tp$name?: string };
+    };
+    const tpName = obj.tp$name || obj.ob$type?.tp$name || '';
+    if (
+      tpName === 'function' ||
+      tpName === 'builtin_function_or_method' ||
+      tpName === 'type' ||
+      tpName === 'module' ||
+      obj.func_code !== undefined ||
+      obj.im_func !== undefined
+    ) {
+      return { value: '', type: tpName || 'function', skip: true };
+    }
+    try {
+      if (Sk.ffi?.remapToJs) {
+        const jsVal = Sk.ffi.remapToJs(val);
+        if (jsVal === null) return { value: 'None', type: 'NoneType' };
+        if (typeof jsVal === 'boolean') return { value: jsVal ? 'True' : 'False', type: 'bool' };
+        if (typeof jsVal === 'number') {
+          return {
+            value: String(jsVal),
+            type: tpName || (Number.isInteger(jsVal) ? 'int' : 'float'),
+          };
+        }
+        if (typeof jsVal === 'string') {
+          const clipped = jsVal.length > 96 ? `${jsVal.slice(0, 93)}...` : jsVal;
+          return { value: JSON.stringify(clipped), type: 'str' };
+        }
+        if (Array.isArray(jsVal)) {
+          const preview = jsVal.slice(0, 24).map((x) =>
+            typeof x === 'string' ? JSON.stringify(x) : x === null ? 'None' : String(x),
+          );
+          const suffix = jsVal.length > 24 ? ', ...' : '';
+          return {
+            value: `[${preview.join(', ')}${suffix}]`,
+            type: tpName || 'list',
+          };
+        }
+        if (typeof jsVal === 'object') {
+          const jsonStr = JSON.stringify(jsVal);
+          const clipped = jsonStr.length > 100 ? `${jsonStr.slice(0, 97)}...` : jsonStr;
+          return { value: clipped, type: tpName || 'dict' };
+        }
+      }
+    } catch {
+      // Fallback to objectRepr
+    }
+    try {
+      const repr = Sk.misceval?.objectRepr?.(val);
+      const reprStr = typeof repr === 'string' ? repr : repr?.v;
+      if (reprStr) {
+        const clipped = reprStr.length > 100 ? `${reprStr.slice(0, 97)}...` : reprStr;
+        return { value: clipped, type: tpName || 'object' };
+      }
+    } catch {
+      // ignore repr failures
+    }
+    return { value: `<${tpName || 'object'}>`, type: tpName || 'object' };
+  }
+  return { value: String(val), type: typeof val };
+}
+
+function extractPythonFrameVariables(
+  Sk: SkulptGlobal,
+  activeFrame: SkulptSuspensionFrame,
+  moduleFrame: SkulptSuspensionFrame,
+  prevMap: Map<string, string>,
+): DebugVariable[] {
+  const vars: DebugVariable[] = [];
+  const seen = new Set<string>();
+
+  const collectFromBag = (bag: Record<string, unknown> | undefined, skipBuiltins: boolean) => {
+    if (!bag || typeof bag !== 'object') return;
+    for (const [name, rawVal] of Object.entries(bag)) {
+      if (seen.has(name)) continue;
+      if (name.startsWith('$') || name.startsWith('__')) continue;
+      if (skipBuiltins && PYTHON_SKIP_GLOBALS.has(name)) continue;
+      const formatted = formatPythonValueSafely(Sk, rawVal);
+      if (formatted.skip) continue;
+      seen.add(name);
+      const prevVal = prevMap.get(name);
+      vars.push({
+        name,
+        value: formatted.value,
+        type: formatted.type,
+        changed: prevVal !== undefined && prevVal !== formatted.value,
+      });
+    }
+  };
+
+  if (activeFrame !== moduleFrame) {
+    collectFromBag(activeFrame.$loc, true);
+    collectFromBag(activeFrame.$tmps, true);
+  }
+  collectFromBag(moduleFrame.$loc, true);
+  if (activeFrame === moduleFrame) {
+    collectFromBag(activeFrame.$tmps, true);
+  }
+
+  return vars.slice(0, 40);
+}
+
+interface CppFunctionRange {
+  name: string;
+  startLine: number;
+  endLine: number;
+}
+
+function extractCppFunctionRanges(code: string): CppFunctionRange[] {
+  const lines = code.split('\n');
+  const ranges: CppFunctionRange[] = [];
+  const skipNames = new Set(['if', 'for', 'while', 'switch', 'catch', 'else', 'sizeof']);
+
+  let braceDepth = 0;
+  let pendingName: string | null = null;
+  let pendingStartLine = 1;
+  let activeFn: CppFunctionRange | null = null;
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const raw = lines[idx];
+    const lineNum = idx + 1;
+    const cleaned = raw.replace(/\/\/.*$/, '').replace(/"(?:\\.|[^"])*"/g, '""');
+
+    if (braceDepth === 0 && !cleaned.trimStart().startsWith('#')) {
+      const m = cleaned.match(/\b([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:const)?\s*(\{)?\s*$/);
+      if (m && !skipNames.has(m[1])) {
+        pendingName = m[1];
+        pendingStartLine = lineNum;
+      }
+    }
+
+    for (const ch of cleaned) {
+      if (ch === '{') {
+        if (braceDepth === 0 && pendingName) {
+          activeFn = { name: pendingName, startLine: pendingStartLine, endLine: lineNum };
+          pendingName = null;
+        }
+        braceDepth++;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+        if (braceDepth === 0 && activeFn) {
+          activeFn.endLine = lineNum;
+          ranges.push(activeFn);
+          activeFn = null;
+        }
+      }
+    }
+  }
+
+  if (activeFn) {
+    activeFn.endLine = lines.length;
+    ranges.push(activeFn);
+  }
+
+  return ranges;
+}
+
+function resolveCppFunctionAtLine(ranges: CppFunctionRange[], line: number): string {
+  for (const r of ranges) {
+    if (line >= r.startLine && line <= r.endLine) {
+      return r.name;
+    }
+  }
+  return 'main';
 }
 
 declare global {
@@ -53,7 +296,12 @@ function ensureJscppIncludes(): void {
 function preprocessCppForBrowser(code: string): string {
   return code
     .replace(/^(\s*#include)\s*</gm, '$1 <')
-    .replace(/<bits\/stdc\+\+\.h>/g, '<bits_stdcpp>');
+    .replace(/<bits\/stdc\+\+\.h>/g, '<bits_stdcpp>')
+    .replace(/(\b(?!sizeof\b)[A-Za-z_][A-Za-z0-9_]*\s*)\(\s*void\s*\)/g, '$1()')
+    .replace(/(s?scanf\s*\(\s*")([^"]*)(")/g, (_m, prefix: string, fmt: string, suffix: string) => {
+      return prefix + fmt.replace(/%\d+([diuoxXfFeEgGcsp])/g, '%$1') + suffix;
+    })
+    .replace(/\bstd::(cout|cin|endl|fixed|setprecision|setw|setfill)\b/g, '$1');
 }
 
 let skulptLoadPromise: Promise<SkulptGlobal> | null = null;
@@ -102,9 +350,24 @@ function preloadScriptAsset(src: string): void {
   document.head.appendChild(link);
 }
 
-async function ensureSkulpt(): Promise<SkulptGlobal> {
+function getLoadedSkulpt(): SkulptGlobal | undefined {
   if (typeof window !== 'undefined' && window.Sk?.builtinFiles?.files) {
     return window.Sk;
+  }
+  const g = globalThis as unknown as { Sk?: SkulptGlobal };
+  if (g.Sk?.builtinFiles?.files) {
+    return g.Sk;
+  }
+  return undefined;
+}
+
+async function ensureSkulpt(): Promise<SkulptGlobal> {
+  const existing = getLoadedSkulpt();
+  if (existing) {
+    return existing;
+  }
+  if (typeof document === 'undefined') {
+    throw new Error('Built-in Python engine is only initialized in a DOM or preloaded Skulpt context.');
   }
   if (skulptLoadPromise) return skulptLoadPromise;
 
@@ -259,27 +522,179 @@ function formatJscppError(err: unknown): string {
   return String(err);
 }
 
-function mapJscppVars(
-  rawVars: JSCPPDebuggerVariable[] | undefined,
+interface JscppRuntimeValue {
+  t?: unknown;
+  v?: unknown;
+}
+
+interface JscppRuntimeScope {
+  variables?: Record<string, unknown>;
+}
+
+interface JscppRuntimeLike {
+  scope?: JscppRuntimeScope[];
+  makeTypeString?: (t: unknown) => string;
+  makeValueString?: (val: unknown, options?: Record<string, unknown>) => string;
+  isPrimitiveType?: (val: unknown) => boolean;
+  isPointerType?: (val: unknown) => boolean;
+  isNormalPointerType?: (val: unknown) => boolean;
+  isArrayType?: (val: unknown) => boolean;
+  isFunctionType?: (t: unknown) => boolean;
+  isClassType?: (val: unknown) => boolean;
+}
+
+const JSCPP_STDLIB_GLOBAL_KEYS = new Set([
+  'cin',
+  'cout',
+  'endl',
+  'NULL',
+  'RAND_MAX',
+  'fixed',
+  'setprecision',
+  'setw',
+  'setfill',
+  'main',
+]);
+
+function isValidJscppValue(val: unknown): val is JscppRuntimeValue & { t: unknown; v: unknown } {
+  return Boolean(val && typeof val === 'object' && 't' in val && 'v' in val);
+}
+
+function formatJscppValueSafely(
+  rt: JscppRuntimeLike,
+  val: unknown,
+  depth = 0,
+): string {
+  if (val === null || val === undefined) return 'nullptr';
+  if (typeof val !== 'object') return String(val);
+  if (!isValidJscppValue(val) || val.t === null || val.t === undefined) {
+    return 'uninitialized';
+  }
+  if (depth > 2) return '...';
+
+  try {
+    if (typeof val.t === 'object' && rt.isFunctionType?.(val.t)) {
+      return '<function>';
+    }
+
+    if (typeof val.t === 'object' && rt.isNormalPointerType?.(val)) {
+      const ptrObj = val.v as { target?: unknown } | null | undefined;
+      if (!ptrObj || ptrObj.target === null || ptrObj.target === undefined) {
+        return 'nullptr';
+      }
+      if (depth >= 1) return '->...';
+      return `-> ${formatJscppValueSafely(rt, ptrObj.target, depth + 1)}`;
+    }
+
+    if (typeof val.t === 'object' && rt.isArrayType?.(val)) {
+      const arrObj = val.v as { position?: number; target?: unknown[] } | null | undefined;
+      if (!arrObj || !Array.isArray(arrObj.target)) {
+        return '[]';
+      }
+      const eleType = (val.t as { eleType?: { name?: string } }).eleType;
+      if (eleType?.name === 'char') {
+        try {
+          if (typeof rt.makeValueString === 'function') {
+            return rt.makeValueString(val, { noPointer: true, noArray: true });
+          }
+        } catch {
+          // fall through to manual char array formatting
+        }
+      }
+      const start = Math.max(0, Number(arrObj.position ?? 0));
+      const slice = arrObj.target.slice(start, start + 24);
+      const formatted = slice.map((item) =>
+        item === null || item === undefined
+          ? 'uninitialized'
+          : formatJscppValueSafely(rt, item, depth + 1),
+      );
+      return arrObj.target.length - start > 24
+        ? `[${formatted.join(', ')}, ...]`
+        : `[${formatted.join(', ')}]`;
+    }
+
+    if (typeof val.t === 'object' && rt.isPrimitiveType?.(val)) {
+      if (typeof val.v === 'number' && Number.isNaN(val.v)) {
+        return 'uninitialized';
+      }
+      if (typeof rt.makeValueString === 'function') {
+        return String(rt.makeValueString(val, { noPointer: true, noArray: true }) ?? '');
+      }
+      return String(val.v ?? '');
+    }
+
+    if (typeof val.t === 'object' && rt.isClassType?.(val)) {
+      return '<object>';
+    }
+
+    if (typeof rt.makeValueString === 'function') {
+      return String(rt.makeValueString(val, { noPointer: true, noArray: true }) ?? '');
+    }
+  } catch {
+    // Fall back safely if JSCPP internal helper hits an edge-case shape
+  }
+
+  if (val.v === null || val.v === undefined) return 'nullptr';
+  if (typeof val.v === 'number' && Number.isNaN(val.v)) return 'uninitialized';
+  if (typeof val.v === 'object') {
+    try {
+      return JSON.stringify(val.v);
+    } catch {
+      return '<value>';
+    }
+  }
+  return String(val.v);
+}
+
+function readJscppVariablesSafely(
+  dbg: unknown,
   prevMap: Map<string, string>,
 ): DebugVariable[] {
-  if (!Array.isArray(rawVars)) return [];
-  const locals: DebugVariable[] = [];
-  for (const entry of rawVars) {
-    if (!entry || !entry.name) continue;
-    const valStr =
-      typeof entry.value === 'object' && entry.value !== null
-        ? JSON.stringify(entry.value)
-        : String(entry.value ?? '');
-    const typeStr = String(entry.type ?? 'auto');
-    const prev = prevMap.get(entry.name);
-    locals.push({
-      name: entry.name,
-      type: typeStr,
-      value: valStr,
-      changed: prev !== undefined && prev !== valStr,
-    });
+  const rt = (dbg as { rt?: JscppRuntimeLike } | null | undefined)?.rt;
+  if (!rt?.scope || !Array.isArray(rt.scope)) {
+    return [];
   }
+
+  const locals: DebugVariable[] = [];
+  const usedNames = new Set<string>();
+
+  for (let scopeIndex = rt.scope.length - 1; scopeIndex >= 0; scopeIndex--) {
+    const vars = rt.scope[scopeIndex]?.variables;
+    if (!vars || typeof vars !== 'object') continue;
+
+    for (const name of Object.keys(vars)) {
+      if (usedNames.has(name)) continue;
+      if (scopeIndex === 0 && JSCPP_STDLIB_GLOBAL_KEYS.has(name)) continue;
+
+      const rawVal = vars[name];
+      if (!isValidJscppValue(rawVal) || rawVal.t === null || rawVal.t === undefined) {
+        continue;
+      }
+      if (scopeIndex === 0 && typeof rawVal.t === 'object' && rt.isFunctionType?.(rawVal.t)) {
+        continue;
+      }
+
+      let typeStr = 'auto';
+      try {
+        if (typeof rt.makeTypeString === 'function') {
+          typeStr = rt.makeTypeString(rawVal.t) || 'auto';
+        }
+      } catch {
+        typeStr = 'auto';
+      }
+
+      const valStr = formatJscppValueSafely(rt, rawVal, 0);
+      const prev = prevMap.get(name);
+      usedNames.add(name);
+      locals.push({
+        name,
+        type: typeStr,
+        value: valStr,
+        changed: prev !== undefined && prev !== valStr,
+      });
+    }
+  }
+
   return locals;
 }
 
@@ -430,17 +845,19 @@ export async function executeInBrowser(request: ExecutionRequest): Promise<Execu
 
 export async function debugInBrowser(request: ExecutionRequest): Promise<DebugTraceResult> {
   const started = performance.now();
+  const timeoutMs = Math.min(Math.max(request.timeoutMs || 10000, 1000), 30000);
 
   if (request.languageId === 'cpp' || request.languageId === 'c') {
     ensureJscppIncludes();
     let stdout = '';
     let inputConsumed = false;
     const preparedCode = preprocessCppForBrowser(request.code);
+    const fnRanges = extractCppFunctionRanges(preparedCode);
 
     try {
       const dbg = JSCPP.run(preparedCode, request.stdin ?? '', {
         debug: true,
-        maxTimeout: request.timeoutMs || 10000,
+        maxTimeout: timeoutMs,
         unsigned_overflow: 'warn',
         stdio: {
           drain() {
@@ -457,32 +874,108 @@ export async function debugInBrowser(request: ExecutionRequest): Promise<DebugTr
       const steps: DebugStep[] = [];
       let prevVarMap = new Map<string, string>();
       let truncated = false;
+      const fnStack: Array<{ functionName: string; line: number; scopeDepth: number }> = [];
+      let prevSnapshotSig = '';
 
       while (true) {
         const node = dbg.nextNode();
-        const lineNum = node?.sLine ?? 1;
-        const locals = mapJscppVars(dbg.variable?.(), prevVarMap);
-        prevVarMap = new Map(locals.map((v) => [v.name, v.value]));
+        const lineNum =
+          node && typeof node.sLine === 'number' && node.sLine >= 1 ? node.sLine : -1;
 
-        steps.push({
-          stepIndex: steps.length,
-          line: lineNum,
-          functionName: 'main',
-          event: 'line',
-          stdout,
-          stderr: '',
-          locals,
-        });
+        if (lineNum >= 1) {
+          const dbgRt = (dbg as unknown as { rt?: JscppRuntimeLike })?.rt;
+          const currScopeDepth = Array.isArray(dbgRt?.scope) ? dbgRt.scope.length : 1;
+          const fnName = resolveCppFunctionAtLine(fnRanges, lineNum);
 
-        if (steps.length >= MAX_BROWSER_STEPS) {
-          truncated = true;
-          break;
+          while (
+            fnStack.length > 1 &&
+            currScopeDepth < fnStack[fnStack.length - 1].scopeDepth
+          ) {
+            fnStack.pop();
+          }
+
+          let eventKind: DebugStep['event'] = 'line';
+          if (fnStack.length === 0) {
+            fnStack.push({ functionName: fnName, line: lineNum, scopeDepth: currScopeDepth });
+          } else {
+            const top = fnStack[fnStack.length - 1];
+            if (top.functionName === fnName) {
+              if (currScopeDepth >= top.scopeDepth + 2) {
+                fnStack.push({ functionName: fnName, line: lineNum, scopeDepth: currScopeDepth });
+                eventKind = 'call';
+              } else {
+                top.line = lineNum;
+              }
+            } else if (currScopeDepth > top.scopeDepth) {
+              fnStack.push({ functionName: fnName, line: lineNum, scopeDepth: currScopeDepth });
+              eventKind = 'call';
+            } else {
+              const existingIdx = fnStack.findIndex((f) => f.functionName === fnName);
+              if (existingIdx >= 0) {
+                fnStack.length = existingIdx + 1;
+                fnStack[existingIdx].line = lineNum;
+                fnStack[existingIdx].scopeDepth = currScopeDepth;
+                eventKind = 'return';
+              } else {
+                fnStack[fnStack.length - 1] = {
+                  functionName: fnName,
+                  line: lineNum,
+                  scopeDepth: currScopeDepth,
+                };
+              }
+            }
+          }
+
+          const locals = readJscppVariablesSafely(dbg, prevVarMap);
+          const varsSig = locals.map((v) => `${v.name}=${v.value}`).join('|');
+          const sig = `${lineNum}:${fnName}:${fnStack.length}:${stdout.length}:${varsSig}`;
+
+          if (sig !== prevSnapshotSig) {
+            prevSnapshotSig = sig;
+            prevVarMap = new Map(locals.map((v) => [v.name, v.value]));
+
+            steps.push({
+              stepIndex: steps.length,
+              line: lineNum,
+              functionName: fnName,
+              event: eventKind,
+              stdout,
+              stderr: '',
+              locals,
+              callStack: fnStack.map((f, idx) => ({
+                functionName: f.functionName,
+                line: f.line,
+                depth: idx,
+              })),
+            });
+
+            if (steps.length >= MAX_BROWSER_STEPS) {
+              truncated = true;
+              break;
+            }
+          }
         }
+
         const status = dbg.next();
         if (status !== false) break;
       }
 
-      if (steps.length > 0) {
+      if (steps.length === 0) {
+        const mainLine =
+          preparedCode
+            .split('\n')
+            .findIndex((l) => /\bmain\s*\(/.test(l)) + 1 || 1;
+        steps.push({
+          stepIndex: 0,
+          line: mainLine,
+          functionName: 'main',
+          event: 'return',
+          stdout,
+          stderr: '',
+          locals: readJscppVariablesSafely(dbg, prevVarMap),
+          callStack: [{ functionName: 'main', line: mainLine, depth: 0 }],
+        });
+      } else {
         steps[steps.length - 1] = {
           ...steps[steps.length - 1],
           stdout,
@@ -525,40 +1018,166 @@ export async function debugInBrowser(request: ExecutionRequest): Promise<DebugTr
   }
 
   if (request.languageId === 'python') {
-    const res = await executeInBrowser(request);
-    const firstNonEmptyLine =
-      request.code
-        .split('\n')
-        .findIndex((l) => l.trim() && !l.trim().startsWith('#')) + 1 || 1;
-    const steps: DebugStep[] =
-      res.status === 'succeeded'
-        ? [
-            {
-              stepIndex: 0,
-              line: firstNonEmptyLine,
-              functionName: '<module>',
-              event: 'return',
-              stdout: res.stdout,
-              stderr: res.stderr,
-              locals: [],
-            },
-          ]
-        : [];
-    return {
-      jobId: request.jobId,
-      languageId: 'python',
-      status: res.status === 'succeeded' ? 'succeeded' : 'runtime_error',
-      steps,
-      totalSteps: steps.length,
-      truncatedTrace: false,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      compileOutput: res.compileOutput,
-      exitCode: res.exitCode,
-      durationMs: res.durationMs,
-      runtimeUsed: 'Built-in Python',
-      errorMessage: res.errorMessage,
-    };
+    const Sk = await ensureSkulpt();
+    let stdout = '';
+    const stdinLines = (request.stdin ?? '').split(/\r?\n/);
+    const sourceLines = request.code.split('\n');
+    const steps: DebugStep[] = [];
+    let prevVarMap = new Map<string, string>();
+    let prevDepth = 1;
+    let truncated = false;
+
+    Sk.execLimit = timeoutMs;
+    Sk.configure({
+      output: (text: string) => {
+        stdout += text;
+      },
+      read: (filename: string) => {
+        const files = Sk.builtinFiles?.files;
+        if (!files || !files[filename]) {
+          throw new Error(`Built-in Python library file not found: ${filename}`);
+        }
+        return files[filename];
+      },
+      inputfun: () => (stdinLines.length > 0 ? (stdinLines.shift() ?? '') : ''),
+      inputfunTakesPrompt: false,
+      debugging: true,
+      __future__: Sk.python3,
+    });
+
+    try {
+      await Sk.misceval.asyncToPromise(
+        () => Sk.importMainWithBody('main', false, request.code, true),
+        {
+          'Sk.debug': (susp: SkulptSuspensionFrame) => {
+            if (!truncated) {
+              const rawFrames: SkulptSuspensionFrame[] = [];
+              let cur: SkulptSuspensionFrame | null | undefined = susp;
+              while (cur) {
+                if (
+                  typeof cur.$lineno === 'number' &&
+                  cur.$lineno >= 1 &&
+                  (!cur.$filename || cur.$filename === 'main.py' || cur.$filename === '<stdin>')
+                ) {
+                  rawFrames.push(cur);
+                }
+                cur = cur.child;
+              }
+
+              if (rawFrames.length > 0) {
+                const moduleFrame = rawFrames[0];
+                const activeFrame = rawFrames[rawFrames.length - 1];
+                const callStack = rawFrames.map((fr, idx) => ({
+                  functionName: inferPythonFrameName(
+                    sourceLines,
+                    fr.$lineno ?? 1,
+                    idx === 0,
+                  ),
+                  line: fr.$lineno ?? 1,
+                  depth: idx,
+                }));
+                const activeMeta = callStack[callStack.length - 1];
+                const locals = extractPythonFrameVariables(
+                  Sk,
+                  activeFrame,
+                  moduleFrame,
+                  prevVarMap,
+                );
+                prevVarMap = new Map(locals.map((v) => [v.name, v.value]));
+
+                const eventKind: DebugStep['event'] =
+                  rawFrames.length > prevDepth
+                    ? 'call'
+                    : rawFrames.length < prevDepth
+                      ? 'return'
+                      : 'line';
+                prevDepth = rawFrames.length;
+
+                steps.push({
+                  stepIndex: steps.length,
+                  line: activeMeta.line,
+                  event: eventKind,
+                  functionName: activeMeta.functionName,
+                  locals,
+                  callStack,
+                  stdout,
+                  stderr: '',
+                });
+
+                if (steps.length >= MAX_BROWSER_STEPS) {
+                  truncated = true;
+                }
+              }
+            }
+            return Promise.resolve(susp.resume?.());
+          },
+        },
+      );
+
+      if (steps.length === 0) {
+        const firstLine =
+          sourceLines.findIndex((l) => l.trim() && !l.trim().startsWith('#')) + 1 || 1;
+        steps.push({
+          stepIndex: 0,
+          line: firstLine,
+          functionName: '<module>',
+          event: 'return',
+          stdout,
+          stderr: '',
+          locals: [],
+          callStack: [{ functionName: '<module>', line: firstLine, depth: 0 }],
+        });
+      } else {
+        steps[steps.length - 1] = {
+          ...steps[steps.length - 1],
+          stdout,
+        };
+      }
+
+      return {
+        jobId: request.jobId,
+        languageId: 'python',
+        status: 'succeeded',
+        steps,
+        totalSteps: steps.length,
+        truncatedTrace: truncated,
+        stdout,
+        stderr: '',
+        compileOutput: '',
+        exitCode: 0,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        runtimeUsed: 'Built-in Python',
+        errorMessage: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTimeout = /time limit exceeded/i.test(msg);
+      const isSyntax = /SyntaxError|IndentationError|ParseError/i.test(msg);
+      if (steps.length > 0) {
+        const last = steps[steps.length - 1];
+        steps[steps.length - 1] = {
+          ...last,
+          event: 'exception',
+          stdout,
+          stderr: msg,
+        };
+      }
+      return {
+        jobId: request.jobId,
+        languageId: 'python',
+        status: isTimeout ? 'timed_out' : isSyntax ? 'compile_error' : 'runtime_error',
+        steps,
+        totalSteps: steps.length,
+        truncatedTrace: truncated,
+        stdout,
+        stderr: isSyntax ? '' : msg,
+        compileOutput: isSyntax ? msg : '',
+        exitCode: isTimeout ? null : 1,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        runtimeUsed: 'Built-in Python',
+        errorMessage: isTimeout ? `Execution timed out after ${timeoutMs} ms.` : msg,
+      };
+    }
   }
 
   return {

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   AlertCircle,
   BookmarkPlus,
@@ -29,7 +30,7 @@ interface BottomToolbarProps {
   onOpenRuntimes: () => void;
 }
 
-export function BottomToolbar({
+export const BottomToolbar = memo(function BottomToolbar({
   language,
   runtime,
   backendStatus = 'online',
@@ -197,4 +198,4 @@ export function BottomToolbar({
       </div>
     </div>
   );
-}
+});

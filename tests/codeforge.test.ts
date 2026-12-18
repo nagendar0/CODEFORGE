@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { LANGUAGES, LANGUAGE_MAP, searchLanguages } from '../src/data/languages';
 import { CodeForgeDatabase } from '../server/db';
@@ -679,6 +680,40 @@ describe('Browser Built-in Fallback Runtime (C/C++/Python)', () => {
     expect(cppDebug.status).toBe('succeeded');
     expect(cppDebug.steps.length).toBeGreaterThan(1);
     expect(cppDebug.stdout.trim()).toBe('10');
+
+    // Regression: starter C++ (<bits/stdc++.h> registers NULL in global scope) and starter C
+    const starterCppDbg = await debugInBrowser({
+      jobId: 'browser-cpp-starter-dbg',
+      languageId: 'cpp',
+      code: LANGUAGE_MAP.cpp.starterCode,
+      stdin: LANGUAGE_MAP.cpp.sampleInput,
+      timeoutMs: 5000,
+    });
+    expect(starterCppDbg.status).toBe('succeeded');
+    expect(starterCppDbg.steps.length).toBeGreaterThanOrEqual(1);
+    expect(starterCppDbg.errorMessage).toBeNull();
+
+    const ptrDbg = await debugInBrowser({
+      jobId: 'browser-cpp-ptr-dbg',
+      languageId: 'cpp',
+      code: '#include<bits/stdc++.h>\nusing namespace std;\nint main(){\n  int x = 7;\n  int *p = &x;\n  int *uninitPtr;\n  cout << *p << endl;\n  return 0;\n}',
+      stdin: '',
+      timeoutMs: 5000,
+    });
+    expect(ptrDbg.status).toBe('succeeded');
+    expect(ptrDbg.stdout.trim()).toBe('7');
+    expect(ptrDbg.steps.some((s) => s.locals.some((v) => v.name === 'x' && v.value === '7'))).toBe(true);
+
+    const starterCDbg = await debugInBrowser({
+      jobId: 'browser-c-starter-dbg',
+      languageId: 'c',
+      code: LANGUAGE_MAP.c.starterCode,
+      stdin: LANGUAGE_MAP.c.sampleInput,
+      timeoutMs: 5000,
+    });
+    expect(starterCDbg.status).toBe('succeeded');
+    expect(starterCDbg.steps.length).toBeGreaterThan(1);
+    expect(starterCDbg.stdout).toContain('Squared count: 25');
   });
 
   it('resolves valid HTTPS direct installer downloads for all external runtimes without setup guides', async () => {
@@ -882,6 +917,185 @@ describe('Offline Speed & Bridge Short-Circuit Optimization', () => {
     } finally {
       globalThis.fetch = originalFetch;
       ideBridge.resetConnectionCache();
+    }
+  });
+});
+
+describe('Offline Debugger Upgrades, Watch Evaluator, Test Cases & Templates', () => {
+  it('traces Python offline step-by-step via Skulpt with function locals and live callStack', async () => {
+    const skulptMainPath = path.resolve(process.cwd(), 'public/runtimes/skulpt.min.js');
+    const skulptStdlibPath = path.resolve(process.cwd(), 'public/runtimes/skulpt-stdlib.js');
+    const g = globalThis as unknown as {
+      Sk?: unknown;
+      window?: typeof globalThis;
+      document?: { getElementById?: () => null };
+    };
+    const prevSk = g.Sk;
+    const prevWindow = g.window;
+    const prevDocument = g.document;
+
+    try {
+      if (!g.window) g.window = globalThis;
+      if (!g.document) g.document = { getElementById: () => null };
+      vm.runInThisContext(fs.readFileSync(skulptMainPath, 'utf8'), { filename: 'skulpt.min.js' });
+      vm.runInThisContext(fs.readFileSync(skulptStdlibPath, 'utf8'), {
+        filename: 'skulpt-stdlib.js',
+      });
+
+      const { debugInBrowser } = await import('../src/utils/browserRuntime');
+      const pyTrace = await debugInBrowser({
+        jobId: 'browser-py-step-dbg',
+        languageId: 'python',
+        code: [
+          'def add(a, b):',
+          '    total = a + b',
+          '    return total',
+          'ans = add(4, 5)',
+          'print(ans)',
+        ].join('\n'),
+        stdin: '',
+        timeoutMs: 5000,
+      });
+
+      expect(pyTrace.status).toBe('succeeded');
+      expect(pyTrace.stdout.trim()).toBe('9');
+      expect(pyTrace.steps.length).toBeGreaterThan(3);
+
+      const insideAddStep = pyTrace.steps.find(
+        (s) =>
+          s.callStack?.some((f) => f.functionName === 'add') &&
+          s.locals.some((v) => v.name === 'total' && v.value === '9'),
+      );
+      expect(insideAddStep).toBeDefined();
+      expect(insideAddStep?.callStack?.map((f) => f.functionName)).toEqual(['<module>', 'add']);
+    } finally {
+      g.Sk = prevSk;
+      g.window = prevWindow;
+      g.document = prevDocument;
+    }
+  });
+
+  it('tracks C++ callStack frames across helper functions in offline debugInBrowser', async () => {
+    const { debugInBrowser } = await import('../src/utils/browserRuntime');
+    const trace = await debugInBrowser({
+      jobId: 'browser-cpp-callstack',
+      languageId: 'cpp',
+      code: [
+        '#include <iostream>',
+        'using namespace std;',
+        'int add(int a, int b) {',
+        '  int sum = a + b;',
+        '  return sum;',
+        '}',
+        'int main() {',
+        '  int res = add(3, 8);',
+        '  cout << res << endl;',
+        '  return 0;',
+        '}',
+      ].join('\n'),
+      stdin: '',
+      timeoutMs: 5000,
+    });
+
+    expect(trace.status).toBe('succeeded');
+    expect(trace.stdout.trim()).toBe('11');
+    const helperStep = trace.steps.find((s) =>
+      s.callStack?.some((f) => f.functionName === 'add'),
+    );
+    expect(helperStep).toBeDefined();
+    expect(helperStep?.callStack?.[0]?.functionName).toBe('main');
+  });
+
+  it('safely evaluates watch expressions and parses pointer/array memory shapes', async () => {
+    const { evaluateWatchExpressions, parseVariableMemoryShape } = await import(
+      '../src/utils/debugWatch'
+    );
+
+    const step = {
+      stepIndex: 0,
+      line: 4,
+      event: 'line' as const,
+      functionName: 'main',
+      stdout: '',
+      stderr: '',
+      locals: [
+        { name: 'a', type: 'int', value: '3' },
+        { name: 'b', type: 'int', value: '4' },
+        { name: 'nums', type: 'int[]', value: '[10, 20, 30]' },
+        { name: 'p', type: 'int*', value: '-> 99' },
+        { name: 'nullPtr', type: 'int*', value: 'nullptr' },
+      ],
+    };
+
+    const evaluated = evaluateWatchExpressions(
+      ['a + b * 2', 'nums[1]', 'len(nums)', '*p', 'missingVar'],
+      step,
+    );
+    expect(evaluated.map((e) => [e.value, e.error])).toEqual([
+      ['11', false],
+      ['20', false],
+      ['3', false],
+      ['99', false],
+      ['"missingVar" not in scope', true],
+    ]);
+
+    expect(parseVariableMemoryShape(step.locals[2])).toEqual({
+      kind: 'array',
+      elements: ['10', '20', '30'],
+      truncated: false,
+    });
+    expect(parseVariableMemoryShape(step.locals[3])).toEqual({
+      kind: 'pointer',
+      isNull: false,
+      target: '99',
+    });
+    expect(parseVariableMemoryShape(step.locals[4])).toEqual({
+      kind: 'pointer',
+      isNull: true,
+      target: 'nullptr',
+    });
+  });
+
+  it('normalizes test case expected vs actual output and validates snippet templates', async () => {
+    const { doesOutputMatchExpected, normalizeTestOutput } = await import(
+      '../src/utils/testCases'
+    );
+    const { SNIPPET_TEMPLATES } = await import('../src/data/snippetTemplates');
+
+    expect(normalizeTestOutput('1 2  \r\n3\t\r\n')).toBe('1 2\n3');
+    expect(doesOutputMatchExpected('7  \r\n15\n1\n', '7\n15\n1')).toBe(true);
+    expect(doesOutputMatchExpected('7\n16\n1', '7\n15\n1')).toBe(false);
+
+    expect(SNIPPET_TEMPLATES.length).toBeGreaterThanOrEqual(8);
+    const ids = new Set(SNIPPET_TEMPLATES.map((t) => t.id));
+    expect(ids.size).toBe(SNIPPET_TEMPLATES.length);
+    for (const tpl of SNIPPET_TEMPLATES) {
+      expect(LANGUAGE_MAP[tpl.languageId]).toBeDefined();
+      expect(tpl.code.length).toBeGreaterThan(20);
+      expect(tpl.expectedOutput.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('persists customStarterCode per language in SQLite settings across restarts', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeforge-starter-test-'));
+    const dbPath = path.join(tempDir, 'starter.db');
+    try {
+      const db1 = new CodeForgeDatabase(dbPath);
+      db1.updateSettings({
+        customStarterCode: {
+          cpp: '// custom fast template\nint main() { return 0; }\n',
+        },
+      });
+      db1.close();
+
+      const db2 = new CodeForgeDatabase(dbPath);
+      const loaded = db2.getSettings();
+      expect(loaded.customStarterCode?.cpp).toBe(
+        '// custom fast template\nint main() { return 0; }\n',
+      );
+      db2.close();
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

@@ -1,9 +1,11 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { memo, useEffect, useRef, type ReactNode } from 'react';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import type * as monacoType from 'monaco-editor';
 import {
   ChevronLeft,
   ChevronRight,
+  CircleDot,
+  FastForward,
   Gauge,
   Maximize2,
   Minimize2,
@@ -44,6 +46,10 @@ interface CodeEditorPaneProps {
   debugStepIndex?: number;
   isDebugPlaying?: boolean;
   debugSpeedMs?: number;
+  breakpoints?: number[];
+  onToggleBreakpoint?: (line: number) => void;
+  onJumpNextBreakpoint?: () => void;
+  onClearBreakpoints?: () => void;
   onSelectTab: (tabId: string) => void;
   onAddTab: () => void;
   onCloseTab: (tabId: string) => void;
@@ -70,7 +76,7 @@ const DEBUG_SPEED_PRESETS = [
   { label: '4x', ms: 85 },
 ];
 
-export function CodeEditorPane({
+export const CodeEditorPane = memo(function CodeEditorPane({
   language,
   code,
   tabs,
@@ -84,6 +90,10 @@ export function CodeEditorPane({
   debugStepIndex = 0,
   isDebugPlaying = false,
   debugSpeedMs = 450,
+  breakpoints = [],
+  onToggleBreakpoint,
+  onJumpNextBreakpoint,
+  onClearBreakpoints,
   onSelectTab,
   onAddTab,
   onCloseTab,
@@ -105,7 +115,21 @@ export function CodeEditorPane({
   const editorRef = useRef<monacoType.editor.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<typeof monacoType | null>(null);
   const debugDecorationsRef = useRef<monacoType.editor.IEditorDecorationsCollection | null>(null);
+  const breakpointDecorationsRef = useRef<monacoType.editor.IEditorDecorationsCollection | null>(null);
   const activeTabElementRef = useRef<HTMLDivElement | null>(null);
+  const prevDebugLineRef = useRef<number | null>(null);
+  const prevDebugTabRef = useRef<string>(activeTabId);
+  const glideBeamRef = useRef<HTMLDivElement | null>(null);
+  const activeSafeLineRef = useRef<number | null>(null);
+
+  const onToggleBreakpointRef = useRef(onToggleBreakpoint);
+  onToggleBreakpointRef.current = onToggleBreakpoint;
+  const onCursorChangeRef = useRef(onCursorChange);
+  onCursorChangeRef.current = onCursorChange;
+  const onRunShortcutRef = useRef(onRunShortcut);
+  onRunShortcutRef.current = onRunShortcut;
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
 
   const hasSteps = Boolean(debugTrace && debugTrace.steps.length > 0);
   const currentStep = hasSteps
@@ -166,40 +190,110 @@ export function CodeEditorPane({
 
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editor) return;
-    editor.updateOptions({ glyphMargin: hasSteps });
-  }, [hasSteps]);
+    const monacoInstance = monacoRef.current;
+    if (!editor || !monacoInstance) return;
+
+    if (!breakpointDecorationsRef.current) {
+      breakpointDecorationsRef.current = editor.createDecorationsCollection([]);
+    }
+
+    if (breakpoints.length === 0) {
+      breakpointDecorationsRef.current.clear();
+      return;
+    }
+
+    const model = editor.getModel();
+    const maxLine = model ? model.getLineCount() : Number.MAX_SAFE_INTEGER;
+    const validLines = breakpoints.filter((ln) => ln >= 1 && ln <= maxLine);
+
+    breakpointDecorationsRef.current.set(
+      validLines.map((ln) => ({
+        range: new monacoInstance.Range(ln, 1, ln, 1),
+        options: {
+          isWholeLine: true,
+          className: 'cf-breakpoint-line',
+          glyphMarginClassName: 'cf-breakpoint-glyph',
+          glyphMarginHoverMessage: { value: `Breakpoint at line ${ln} (click to remove)` },
+        },
+      })),
+    );
+  }, [breakpoints, activeTabId, code]);
 
   useEffect(() => {
     const editor = editorRef.current;
     const monacoInstance = monacoRef.current;
+    const beam = glideBeamRef.current;
     if (!editor || !monacoInstance) return;
 
     if (!debugDecorationsRef.current) {
       debugDecorationsRef.current = editor.createDecorationsCollection([]);
     }
 
+    if (prevDebugTabRef.current !== activeTabId) {
+      prevDebugTabRef.current = activeTabId;
+      prevDebugLineRef.current = null;
+    }
+
+    const syncBeamPosition = (lineNumber: number | null, animate: boolean) => {
+      if (!beam) return;
+      if (!lineNumber || lineNumber < 1) {
+        beam.style.opacity = '0';
+        return;
+      }
+      const lineTop = editor.getTopForLineNumber(lineNumber) - editor.getScrollTop();
+      const lineHeight = editor.getOption(monacoInstance.editor.EditorOption.lineHeight);
+      if (!animate) {
+        beam.style.transition = 'none';
+      } else {
+        beam.style.transition = '';
+      }
+      beam.style.height = `${lineHeight}px`;
+      beam.style.transform = `translate3d(0, ${Math.round(lineTop)}px, 0)`;
+      beam.style.opacity = '1';
+    };
+
     if (activeDebugLine && activeDebugLine >= 1) {
       const model = editor.getModel();
       const maxLine = model ? model.getLineCount() : activeDebugLine;
       const safeLine = Math.min(Math.max(1, activeDebugLine), maxLine);
-      debugDecorationsRef.current.set([
+      const prevLine = prevDebugLineRef.current;
+      const parity = debugStepIndex % 2 === 0 ? 'a' : 'b';
+
+      const nextDecorations: monacoType.editor.IModelDeltaDecoration[] = [
         {
           range: new monacoInstance.Range(safeLine, 1, safeLine, 1),
           options: {
             isWholeLine: true,
-            className: 'cf-debug-active-line',
+            className: `cf-debug-active-line-${parity}`,
             linesDecorationsClassName: 'cf-debug-active-gutter',
-            glyphMarginClassName: 'cf-debug-active-glyph',
+            glyphMarginClassName: `cf-debug-active-glyph-${parity}`,
           },
         },
-      ]);
+      ];
+
+      if (prevLine !== null && prevLine >= 1 && prevLine <= maxLine && prevLine !== safeLine) {
+        nextDecorations.push({
+          range: new monacoInstance.Range(prevLine, 1, prevLine, 1),
+          options: {
+            isWholeLine: true,
+            className: `cf-debug-prev-line-${parity}`,
+          },
+        });
+      }
+
+      prevDebugLineRef.current = safeLine;
+      activeSafeLineRef.current = safeLine;
+      debugDecorationsRef.current.set(nextDecorations);
+      syncBeamPosition(safeLine, true);
       editor.revealLineInCenterIfOutsideViewport(
         safeLine,
         monacoInstance.editor.ScrollType.Smooth,
       );
     } else {
+      prevDebugLineRef.current = null;
+      activeSafeLineRef.current = null;
       debugDecorationsRef.current.clear();
+      syncBeamPosition(null, false);
     }
   }, [activeDebugLine, hasSteps, debugStepIndex, activeTabId]);
 
@@ -207,18 +301,40 @@ export function CodeEditorPane({
     editorRef.current = editor;
     monacoRef.current = monacoInstance;
     debugDecorationsRef.current = editor.createDecorationsCollection([]);
+    breakpointDecorationsRef.current = editor.createDecorationsCollection([]);
     monacoInstance.editor.setTheme(monacoTheme);
 
     editor.onDidChangeCursorPosition((e) => {
-      onCursorChange(e.position.lineNumber, e.position.column);
+      onCursorChangeRef.current(e.position.lineNumber, e.position.column);
+    });
+
+    editor.onDidScrollChange(() => {
+      const beam = glideBeamRef.current;
+      const lineNum = activeSafeLineRef.current;
+      if (!beam || !lineNum) return;
+      const lineTop = editor.getTopForLineNumber(lineNum) - editor.getScrollTop();
+      beam.style.transition = 'none';
+      beam.style.transform = `translate3d(0, ${Math.round(lineTop)}px, 0)`;
+    });
+
+    editor.onMouseDown((e) => {
+      const targetType = e.target.type;
+      const lineNum = e.target.position?.lineNumber;
+      if (!lineNum) return;
+      if (
+        targetType === monacoInstance.editor.MouseTargetType.GUTTER_GLYPH_MARGIN ||
+        targetType === monacoInstance.editor.MouseTargetType.GUTTER_LINE_NUMBERS
+      ) {
+        onToggleBreakpointRef.current?.(lineNum);
+      }
     });
 
     editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.Enter, () => {
-      onRunShortcut();
+      onRunShortcutRef.current();
     });
 
     editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyS, () => {
-      onSave();
+      onSaveRef.current();
     });
   };
 
@@ -230,6 +346,13 @@ export function CodeEditorPane({
       void action.run();
     }
   };
+
+  const hasNextBreakpointAhead = Boolean(
+    hasSteps &&
+      debugTrace &&
+      breakpoints.length > 0 &&
+      debugTrace.steps.some((s, idx) => idx > debugStepIndex && breakpoints.includes(s.line)),
+  );
 
   return (
     <div className="flex flex-col h-full w-full rounded-lg border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] overflow-hidden">
@@ -322,6 +445,18 @@ export function CodeEditorPane({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {breakpoints.length > 0 && (
+            <button
+              type="button"
+              onClick={onClearBreakpoints}
+              title={`Clear ${breakpoints.length} breakpoint(s) (click gutter line numbers to toggle)`}
+              className="flex items-center gap-1 px-2 py-1 text-xs font-mono rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 transition-colors whitespace-nowrap shrink-0"
+            >
+              <CircleDot className="w-3 h-3" />
+              <span>{breakpoints.length} BP</span>
+              <X className="w-3 h-3" />
+            </button>
+          )}
           {language.supportsFormatting && (
             <button
               type="button"
@@ -369,7 +504,12 @@ export function CodeEditorPane({
       </div>
 
       {/* Monaco Editor Surface with ErrorBoundary fallback */}
-      <div className="flex-1 min-h-0 relative bg-[var(--cf-bg-app)]">
+      <div className="flex-1 min-h-0 relative bg-[var(--cf-bg-app)] overflow-hidden">
+        <div
+          ref={glideBeamRef}
+          aria-hidden="true"
+          className="cf-debug-glide-beam pointer-events-none absolute left-0 top-0 w-[3px] bg-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.75)] z-20 opacity-0"
+        />
         <ErrorBoundary
           fallback={() => (
             <textarea
@@ -403,6 +543,7 @@ export function CodeEditorPane({
               wordWrap: settings.wordWrap ? 'on' : 'off',
               minimap: { enabled: false },
               lineNumbers: 'on',
+              glyphMargin: true,
               matchBrackets: 'always',
               autoClosingBrackets: 'always',
               autoClosingQuotes: 'always',
@@ -495,6 +636,25 @@ export function CodeEditorPane({
               <span>Forward</span>
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
+            {onJumpNextBreakpoint && (
+              <button
+                type="button"
+                onClick={onJumpNextBreakpoint}
+                disabled={!hasNextBreakpointAhead}
+                title={
+                  breakpoints.length === 0
+                    ? 'Click editor line numbers to set a breakpoint'
+                    : hasNextBreakpointAhead
+                      ? 'Continue to next breakpoint'
+                      : 'No breakpoint hit ahead in trace'
+                }
+                aria-label="Continue to next breakpoint"
+                className="flex items-center gap-1 px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-xs font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-40 disabled:pointer-events-none"
+              >
+                <FastForward className="w-3.5 h-3.5" />
+                <span>Next BP</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onStepLast}
@@ -553,4 +713,4 @@ export function CodeEditorPane({
       {bottomToolbar}
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -64,7 +64,7 @@ interface SettingsModalProps {
   onCleanupTempFiles: () => Promise<{ removedEntries: number }>;
 }
 
-export function SettingsModal({
+export const SettingsModal = memo(function SettingsModal({
   open,
   initialTab,
   settings,
@@ -568,6 +568,73 @@ export function SettingsModal({
                     <span>Reset Settings</span>
                   </button>
                 </div>
+              </div>
+
+              <div className="p-4 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-[var(--cf-text-primary)]">
+                      Custom Language Starter Code
+                    </h3>
+                    <p className="text-[11px] text-[var(--cf-text-muted)] mt-0.5">
+                      Save any buffer as your starter template from Code Snippets, or reset overrides here.
+                    </p>
+                  </div>
+                </div>
+
+                {Object.keys(draft.customStarterCode ?? {}).length === 0 ? (
+                  <div className="text-xs text-[var(--cf-text-muted)] italic">
+                    All languages currently use built-in starter templates.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {Object.entries(draft.customStarterCode ?? {}).map(([langId, starterCode]) => {
+                      const langMeta = LANGUAGES.find((l) => l.id === langId);
+                      return (
+                        <div
+                          key={langId}
+                          className="p-2.5 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-medium text-[var(--cf-text-primary)]">
+                              {langMeta?.name ?? langId}{' '}
+                              <span className="font-mono text-[11px] text-sky-400">
+                                ({starterCode.split('\n').length} lines)
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextStarters = { ...(draft.customStarterCode ?? {}) };
+                                delete nextStarters[langId];
+                                setDraft({ ...draft, customStarterCode: nextStarters });
+                                setNotice(`Removed custom starter override for ${langMeta?.name ?? langId}. Save Settings to apply.`);
+                              }}
+                              className="px-2 py-0.5 text-[11px] rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-amber-400 hover:bg-[var(--cf-bg-elevated)]"
+                            >
+                              Reset to Default
+                            </button>
+                          </div>
+                          <textarea
+                            value={starterCode}
+                            onChange={(e) => {
+                              setDraft({
+                                ...draft,
+                                customStarterCode: {
+                                  ...(draft.customStarterCode ?? {}),
+                                  [langId]: e.target.value,
+                                },
+                              });
+                            }}
+                            rows={3}
+                            spellCheck={false}
+                            className="w-full px-2 py-1.5 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] font-mono text-[11px] text-[var(--cf-text-primary)] focus:outline-none focus:border-sky-500"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           ) : tab === 'runtimes' ? (
@@ -1160,4 +1227,4 @@ export function SettingsModal({
       </div>
     </div>
   );
-}
+});

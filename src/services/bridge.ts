@@ -48,6 +48,7 @@ const DEFAULT_SETTINGS_FALLBACK: AppSettings = {
   defaultLanguage: 'cpp',
   defaultTimeoutMs: 10000,
   customPaths: {},
+  customStarterCode: {},
   snippetStoragePath: '',
 };
 
@@ -100,6 +101,12 @@ function readLocalSettings(): AppSettings {
       ...DEFAULT_SETTINGS_FALLBACK.customPaths,
       ...(parsed.customPaths && typeof parsed.customPaths === 'object' ? parsed.customPaths : {}),
     },
+    customStarterCode: {
+      ...DEFAULT_SETTINGS_FALLBACK.customStarterCode,
+      ...(parsed.customStarterCode && typeof parsed.customStarterCode === 'object'
+        ? parsed.customStarterCode
+        : {}),
+    },
   };
 }
 
@@ -110,6 +117,12 @@ function writeLocalSettings(settings: AppSettings): AppSettings {
     customPaths: {
       ...DEFAULT_SETTINGS_FALLBACK.customPaths,
       ...(settings.customPaths && typeof settings.customPaths === 'object' ? settings.customPaths : {}),
+    },
+    customStarterCode: {
+      ...DEFAULT_SETTINGS_FALLBACK.customStarterCode,
+      ...(settings.customStarterCode && typeof settings.customStarterCode === 'object'
+        ? settings.customStarterCode
+        : {}),
     },
   };
   writeJsonStorage(LOCAL_SETTINGS_KEY, merged);

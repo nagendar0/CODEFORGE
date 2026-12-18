@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Clock, Search, X } from 'lucide-react';
 import { LANGUAGE_CATEGORIES, LANGUAGES, searchLanguages } from '../../data/languages';
 import type { LanguageCategory, LanguageDefinition, RuntimeStatus } from '../../types/ide';
@@ -12,7 +12,7 @@ interface LanguageSelectorProps {
   onSelect: (languageId: string) => void;
 }
 
-export function LanguageSelector({
+export const LanguageSelector = memo(function LanguageSelector({
   selectedLanguageId,
   runtimes,
   backendStatus = 'online',
@@ -349,4 +349,4 @@ export function LanguageSelector({
       )}
     </div>
   );
-}
+});

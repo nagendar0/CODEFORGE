@@ -140,6 +140,26 @@ def _extract_locals(frame):
         })
     return out[:40]
 
+def _build_call_stack(frame):
+    stack = []
+    cur = frame
+    while cur is not None:
+        try:
+            fn_file = os.path.abspath(cur.f_code.co_filename)
+        except Exception:
+            break
+        if fn_file != USER_FILE:
+            break
+        stack.append({
+            "functionName": cur.f_code.co_name,
+            "line": int(cur.f_lineno),
+        })
+        cur = cur.f_back
+    stack.reverse()
+    for idx, entry in enumerate(stack):
+        entry["depth"] = idx
+    return stack
+
 def _record(frame, event):
     global truncated_trace
     if len(steps) >= MAX_STEPS:
@@ -151,6 +171,7 @@ def _record(frame, event):
         "event": event,
         "functionName": frame.f_code.co_name,
         "locals": _extract_locals(frame),
+        "callStack": _build_call_stack(frame),
         "stdout": stdout_buf.getvalue(),
         "stderr": stderr_buf.getvalue(),
     })
@@ -1522,6 +1543,7 @@ export class DebugEngine {
       : '';
 
     const parsedSteps: DebugStep[] = [];
+    const cppCallStack: Array<{ functionName: string; line: number }> = [];
     for (const lineStr of rawJsonl.split(/\r?\n/)) {
       if (!lineStr.trim()) continue;
       try {
@@ -1533,13 +1555,32 @@ export class DebugEngine {
           stdoutLen: number;
           locals: DebugVariable[];
         };
+        const fn = rec.functionName ?? 'main';
+        const line = rec.line;
+        const ev = rec.event ?? 'line';
+        const existingIdx = cppCallStack.findIndex((f) => f.functionName === fn);
+        if (existingIdx >= 0) {
+          cppCallStack.length = existingIdx + 1;
+          cppCallStack[existingIdx].line = line;
+        } else {
+          cppCallStack.push({ functionName: fn, line });
+        }
+        const callStackSnapshot = cppCallStack.map((f, depth) => ({
+          functionName: f.functionName,
+          line: f.line,
+          depth,
+        }));
+        if (ev === 'return' && cppCallStack.length > 1) {
+          cppCallStack.pop();
+        }
         const sliceLen = Math.max(0, Math.min(rec.stdoutLen ?? 0, capturedStdout.length));
         parsedSteps.push({
           stepIndex: parsedSteps.length,
-          line: rec.line,
-          event: rec.event ?? 'line',
-          functionName: rec.functionName ?? 'main',
+          line,
+          event: ev,
+          functionName: fn,
           locals: rec.locals ?? [],
+          callStack: callStackSnapshot,
           stdout: capturedStdout.slice(0, sliceLen),
           stderr: '',
         });

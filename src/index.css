@@ -92,63 +92,207 @@ html.dark.theme-high-contrast {
   background: rgba(56, 189, 248, 0.6);
 }
 
-@keyframes cfDebugLinePulse {
+@keyframes cfDebugLineEnterA {
   0% {
-    background-color: rgba(245, 158, 11, 0.28);
-    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.45);
-  }
-  50% {
-    background-color: rgba(245, 158, 11, 0.16);
-    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.22);
+    background-color: rgba(245, 158, 11, 0.32);
+    box-shadow: inset 3px 0 0 0 rgba(251, 191, 36, 0.95);
   }
   100% {
-    background-color: rgba(245, 158, 11, 0.28);
-    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.45);
+    background-color: rgba(245, 158, 11, 0.16);
+    box-shadow: inset 3px 0 0 0 rgba(245, 158, 11, 0.85);
   }
 }
 
-@keyframes cfDebugArrowSlide {
+@keyframes cfDebugLineEnterB {
+  0% {
+    background-color: rgba(245, 158, 11, 0.32);
+    box-shadow: inset 3px 0 0 0 rgba(251, 191, 36, 0.95);
+  }
+  100% {
+    background-color: rgba(245, 158, 11, 0.16);
+    box-shadow: inset 3px 0 0 0 rgba(245, 158, 11, 0.85);
+  }
+}
+
+@keyframes cfDebugLineBreath {
   0%,
   100% {
-    transform: translateX(0);
-    opacity: 0.95;
+    background-color: rgba(245, 158, 11, 0.16);
+    box-shadow: inset 3px 0 0 0 rgba(245, 158, 11, 0.85);
   }
   50% {
-    transform: translateX(2px);
-    opacity: 1;
+    background-color: rgba(245, 158, 11, 0.22);
+    box-shadow: inset 3px 0 0 0 rgba(251, 191, 36, 0.95);
   }
 }
 
-@keyframes cfVarHighlight {
+@keyframes cfDebugPrevLineFadeA {
   0% {
-    background-color: rgba(56, 189, 248, 0.28);
+    background-color: rgba(245, 158, 11, 0.15);
+  }
+  100% {
+    background-color: rgba(245, 158, 11, 0);
+  }
+}
+
+@keyframes cfDebugPrevLineFadeB {
+  0% {
+    background-color: rgba(245, 158, 11, 0.15);
+  }
+  100% {
+    background-color: rgba(245, 158, 11, 0);
+  }
+}
+
+@keyframes cfDebugArrowEnterA {
+  0% {
+    transform: translateX(-5px) scale(0.88);
+    opacity: 0.25;
+  }
+  65% {
+    transform: translateX(1px) scale(1.05);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(0) scale(1);
+    opacity: 0.95;
+  }
+}
+
+@keyframes cfDebugArrowEnterB {
+  0% {
+    transform: translateX(-5px) scale(0.88);
+    opacity: 0.25;
+  }
+  65% {
+    transform: translateX(1px) scale(1.05);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(0) scale(1);
+    opacity: 0.95;
+  }
+}
+
+@keyframes cfVarHighlightA {
+  0% {
+    background-color: rgba(56, 189, 248, 0.34);
+    box-shadow: inset 3px 0 0 0 rgba(56, 189, 248, 0.95);
+  }
+  35% {
+    background-color: rgba(56, 189, 248, 0.2);
+    box-shadow: inset 3px 0 0 0 rgba(56, 189, 248, 0.72);
   }
   100% {
     background-color: rgba(56, 189, 248, 0.08);
+    box-shadow: inset 2px 0 0 0 rgba(56, 189, 248, 0.45);
   }
 }
 
-.monaco-editor .cf-debug-active-line {
-  background-color: rgba(245, 158, 11, 0.2);
-  animation: cfDebugLinePulse 1.4s ease-in-out infinite;
-  transition: background-color 180ms ease;
+@keyframes cfVarHighlightB {
+  0% {
+    background-color: rgba(56, 189, 248, 0.34);
+    box-shadow: inset 3px 0 0 0 rgba(56, 189, 248, 0.95);
+  }
+  35% {
+    background-color: rgba(56, 189, 248, 0.2);
+    box-shadow: inset 3px 0 0 0 rgba(56, 189, 248, 0.72);
+  }
+  100% {
+    background-color: rgba(56, 189, 248, 0.08);
+    box-shadow: inset 2px 0 0 0 rgba(56, 189, 248, 0.45);
+  }
 }
 
-:root:not(.dark) .monaco-editor .cf-debug-active-line {
-  background-color: rgba(245, 158, 11, 0.22);
+@keyframes cfVarValuePopA {
+  0% {
+    background-color: rgba(56, 189, 248, 0.28);
+    transform: translateY(-1px) scale(1.02);
+  }
+  100% {
+    background-color: rgba(56, 189, 248, 0.07);
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cfVarValuePopB {
+  0% {
+    background-color: rgba(56, 189, 248, 0.28);
+    transform: translateY(-1px) scale(1.02);
+  }
+  100% {
+    background-color: rgba(56, 189, 248, 0.07);
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cfMemFlashA {
+  0% {
+    border-color: rgba(56, 189, 248, 0.85);
+    background-color: rgba(56, 189, 248, 0.22);
+    transform: translateY(-1px);
+  }
+  100% {
+    border-color: rgba(56, 189, 248, 0.35);
+    background-color: rgba(56, 189, 248, 0.06);
+    transform: translateY(0);
+  }
+}
+
+@keyframes cfMemFlashB {
+  0% {
+    border-color: rgba(56, 189, 248, 0.85);
+    background-color: rgba(56, 189, 248, 0.22);
+    transform: translateY(-1px);
+  }
+  100% {
+    border-color: rgba(56, 189, 248, 0.35);
+    background-color: rgba(56, 189, 248, 0.06);
+    transform: translateY(0);
+  }
+}
+
+.monaco-editor .cf-debug-active-line-a {
+  background-color: rgba(245, 158, 11, 0.16);
+  animation:
+    cfDebugLineEnterA 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards,
+    cfDebugLineBreath 2.2s ease-in-out 260ms infinite;
+}
+
+.monaco-editor .cf-debug-active-line-b {
+  background-color: rgba(245, 158, 11, 0.16);
+  animation:
+    cfDebugLineEnterB 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards,
+    cfDebugLineBreath 2.2s ease-in-out 260ms infinite;
+}
+
+:root:not(.dark) .monaco-editor .cf-debug-active-line-a,
+:root:not(.dark) .monaco-editor .cf-debug-active-line-b {
+  background-color: rgba(245, 158, 11, 0.2);
+}
+
+.monaco-editor .cf-debug-prev-line-a {
+  animation: cfDebugPrevLineFadeA 380ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.monaco-editor .cf-debug-prev-line-b {
+  animation: cfDebugPrevLineFadeB 380ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .monaco-editor .cf-debug-active-gutter {
-  border-left: 3px solid #f59e0b;
+  border-left: 2px solid rgba(245, 158, 11, 0.9);
+  transition: border-color 200ms ease;
 }
 
-.monaco-editor .cf-debug-active-glyph {
+.monaco-editor .cf-debug-active-glyph-a,
+.monaco-editor .cf-debug-active-glyph-b {
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
-.monaco-editor .cf-debug-active-glyph::before {
+.monaco-editor .cf-debug-active-glyph-a::before,
+.monaco-editor .cf-debug-active-glyph-b::before {
   content: '';
   display: block;
   width: 0;
@@ -157,11 +301,73 @@ html.dark.theme-high-contrast {
   border-top: 5px solid transparent;
   border-bottom: 5px solid transparent;
   border-left: 8px solid #f59e0b;
-  animation: cfDebugArrowSlide 0.9s ease-in-out infinite;
 }
 
-.cf-var-changed {
-  animation: cfVarHighlight 0.6s ease-out forwards;
+.monaco-editor .cf-debug-active-glyph-a::before {
+  animation: cfDebugArrowEnterA 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.monaco-editor .cf-debug-active-glyph-b::before {
+  animation: cfDebugArrowEnterB 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.cf-debug-glide-beam {
+  transition:
+    transform 210ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 180ms ease,
+    opacity 180ms ease;
+  will-change: transform, opacity;
+}
+
+.cf-var-row {
+  transition:
+    background-color 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cf-var-changed-a {
+  animation: cfVarHighlightA 760ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.cf-var-changed-b {
+  animation: cfVarHighlightB 760ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.cf-var-val-a {
+  animation: cfVarValuePopA 540ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.cf-var-val-b {
+  animation: cfVarValuePopB 540ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.cf-mem-changed-a {
+  animation: cfMemFlashA 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.cf-mem-changed-b {
+  animation: cfMemFlashB 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.monaco-editor .cf-breakpoint-line {
+  background-color: rgba(244, 63, 94, 0.12);
+}
+
+.monaco-editor .cf-breakpoint-glyph {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.monaco-editor .cf-breakpoint-glyph::before {
+  content: '';
+  display: block;
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  background-color: #f43f5e;
+  box-shadow: 0 0 0 2px rgba(244, 63, 94, 0.25);
 }
 
 @media (prefers-reduced-motion: reduce) {

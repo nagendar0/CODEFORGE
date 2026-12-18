@@ -23,6 +23,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultLanguage: 'cpp',
   defaultTimeoutMs: 10000,
   customPaths: {},
+  customStarterCode: {},
   snippetStoragePath: DEFAULT_DB_PATH,
   updateFeedUrl: '',
 };
@@ -103,6 +104,7 @@ export class CodeForgeDatabase {
         ...DEFAULT_SETTINGS,
         ...parsed,
         customPaths: parsed.customPaths ?? {},
+        customStarterCode: parsed.customStarterCode ?? {},
         snippetStoragePath: this.dbPath,
       };
     } catch {
@@ -116,6 +118,10 @@ export class CodeForgeDatabase {
       ...current,
       ...patch,
       customPaths: patch.customPaths !== undefined ? patch.customPaths : current.customPaths,
+      customStarterCode:
+        patch.customStarterCode !== undefined
+          ? patch.customStarterCode
+          : current.customStarterCode ?? {},
       snippetStoragePath: this.dbPath,
     };
     this.db

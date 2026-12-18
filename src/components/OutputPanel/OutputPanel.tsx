@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   Bug,
   CheckCircle2,
   ChevronDown,
@@ -10,9 +11,14 @@ import {
   Download,
   Eraser,
   Eye,
+  FlaskConical,
+  Layers,
   Loader2,
   OctagonX,
+  Plus,
+  Trash2,
   WrapText,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import type {
@@ -22,12 +28,17 @@ import type {
   RuntimeInstallResult,
   RuntimeProgressState,
   RuntimeStatus,
+  TestCaseItem,
+  TestCaseRunResult,
 } from '../../types/ide';
+import {
+  evaluateWatchExpressions,
+  parseVariableMemoryShape,
+} from '../../utils/debugWatch';
 import { isRuntimeActive } from '../../utils/runtimeStatus';
 
 interface OutputPanelProps {
   language: LanguageDefinition;
-  code: string;
   isRunning: boolean;
   isDebugging: boolean;
   debugTrace: DebugTraceResult | null;
@@ -35,11 +46,17 @@ interface OutputPanelProps {
   result: ExecutionResult | null;
   runtime: RuntimeStatus | undefined;
   backendStatus?: 'checking' | 'online' | 'offline';
-  backendError?: string | null;
   isInstallingRuntime: boolean;
   installResult?: RuntimeInstallResult;
   runtimeProgress?: RuntimeProgressState | null;
   collapsed: boolean;
+  watchExpressions?: string[];
+  onAddWatch?: (expr: string) => void;
+  onRemoveWatch?: (expr: string) => void;
+  inputMode?: 'stdin' | 'testcases';
+  testCases?: TestCaseItem[];
+  testCaseResults?: TestCaseRunResult[];
+  isRunningCases?: boolean;
   onToggleCollapse: () => void;
   onClear: () => void;
   onExitDebug: () => void;
@@ -48,9 +65,8 @@ interface OutputPanelProps {
   onRetryBackend?: () => void;
 }
 
-export function OutputPanel({
+export const OutputPanel = memo(function OutputPanel({
   language,
-  code,
   isRunning,
   isDebugging,
   debugTrace,
@@ -58,11 +74,17 @@ export function OutputPanel({
   result,
   runtime,
   backendStatus = 'online',
-  backendError = null,
   isInstallingRuntime,
   installResult,
   runtimeProgress = null,
   collapsed,
+  watchExpressions = [],
+  onAddWatch,
+  onRemoveWatch,
+  inputMode = 'stdin',
+  testCases = [],
+  testCaseResults = [],
+  isRunningCases = false,
   onToggleCollapse,
   onClear,
   onExitDebug,
@@ -70,20 +92,94 @@ export function OutputPanel({
   onOpenRuntimes,
   onRetryBackend,
 }: OutputPanelProps) {
-  const [activeTab, setActiveTab] = useState<'output' | 'compiler'>('output');
+  const [activeTab, setActiveTab] = useState<'output' | 'compiler' | 'cases'>('output');
   const [copied, setCopied] = useState(false);
   const [wrapOutput, setWrapOutput] = useState(true);
+  const [watchDraft, setWatchDraft] = useState('');
+  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
+
+  const hasTestResults = testCaseResults.length > 0;
+  useEffect(() => {
+    if (isRunningCases || (inputMode === 'testcases' && hasTestResults)) {
+      setActiveTab('cases');
+    } else if (inputMode === 'stdin' && activeTab === 'cases' && !hasTestResults) {
+      setActiveTab('output');
+    }
+  }, [isRunningCases, inputMode, hasTestResults, activeTab]);
+
+  useEffect(() => {
+    if (testCaseResults.length === 0) {
+      setSelectedCaseId(null);
+      return;
+    }
+    if (!selectedCaseId || !testCaseResults.some((r) => r.caseId === selectedCaseId)) {
+      const firstFailed = testCaseResults.find((r) => !r.passed);
+      setSelectedCaseId((firstFailed ?? testCaseResults[0]).caseId);
+    }
+  }, [testCaseResults, selectedCaseId]);
 
   const isDebugActive = Boolean(debugTrace);
-  const currentDebugStep =
+  const clampedStepIndex =
     debugTrace && debugTrace.steps.length > 0
-      ? debugTrace.steps[Math.min(Math.max(debugStepIndex, 0), debugTrace.steps.length - 1)]
-      : null;
+      ? Math.min(Math.max(debugStepIndex, 0), debugTrace.steps.length - 1)
+      : 0;
+  const currentDebugStep =
+    debugTrace && debugTrace.steps.length > 0 ? debugTrace.steps[clampedStepIndex] : null;
+  const prevDebugStep =
+    debugTrace && clampedStepIndex > 0 ? debugTrace.steps[clampedStepIndex - 1] ?? null : null;
+  const stepParity = clampedStepIndex % 2 === 0 ? 'a' : 'b';
 
   const effectiveTab =
     activeTab === 'compiler' && language.executionMode !== 'compiled'
       ? 'output'
-      : activeTab;
+      : activeTab === 'cases' && !hasTestResults && !isRunningCases
+        ? 'output'
+        : activeTab;
+
+  const watchEvaluations = useMemo(
+    () =>
+      isDebugActive
+        ? evaluateWatchExpressions(watchExpressions, currentDebugStep)
+        : [],
+    [isDebugActive, watchExpressions, currentDebugStep],
+  );
+
+  const prevWatchValues = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!isDebugActive || !prevDebugStep) return map;
+    for (const item of evaluateWatchExpressions(watchExpressions, prevDebugStep)) {
+      if (!item.error) map.set(item.expression, item.value);
+    }
+    return map;
+  }, [isDebugActive, watchExpressions, prevDebugStep]);
+
+  const prevLocalValues = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!prevDebugStep) return map;
+    for (const v of prevDebugStep.locals) {
+      map.set(v.name, v.value);
+    }
+    return map;
+  }, [prevDebugStep]);
+
+  const prevMemoryShapes = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof parseVariableMemoryShape>>();
+    if (!prevDebugStep) return map;
+    for (const v of prevDebugStep.locals) {
+      const shape = parseVariableMemoryShape(v);
+      if (shape.kind !== 'primitive') {
+        map.set(v.name, shape);
+      }
+    }
+    return map;
+  }, [prevDebugStep]);
+
+  const memoryCards = useMemo(() => {
+    if (!currentDebugStep) return [];
+    return currentDebugStep.locals
+      .map((v) => ({ variable: v, shape: parseVariableMemoryShape(v) }))
+      .filter((entry) => entry.shape.kind !== 'primitive');
+  }, [currentDebugStep]);
 
   const activeText = useMemo(() => {
     if (isDebugActive) {
@@ -94,11 +190,25 @@ export function OutputPanel({
         .filter(Boolean)
         .join('\n');
     }
+    if (effectiveTab === 'cases' && hasTestResults) {
+      const selected =
+        testCaseResults.find((r) => r.caseId === selectedCaseId) ?? testCaseResults[0];
+      return [selected?.stdout, selected?.stderr].filter(Boolean).join('\n');
+    }
     if (effectiveTab === 'compiler') {
       return result?.compileOutput ?? '';
     }
     return [result?.stdout, result?.stderr].filter(Boolean).join('\n');
-  }, [isDebugActive, currentDebugStep, debugTrace, effectiveTab, result]);
+  }, [
+    isDebugActive,
+    currentDebugStep,
+    debugTrace,
+    effectiveTab,
+    hasTestResults,
+    testCaseResults,
+    selectedCaseId,
+    result,
+  ]);
 
   const outputMetrics = useMemo(() => {
     if (!activeText) return null;
@@ -142,11 +252,11 @@ export function OutputPanel({
         </span>
       );
     }
-    if (isRunning) {
+    if (isRunning || isRunningCases) {
       return (
         <span className="flex items-center gap-1.5 text-xs font-medium text-sky-400">
           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          <span>Running</span>
+          <span>{isRunningCases ? 'Running Cases' : 'Running'}</span>
         </span>
       );
     }
@@ -158,6 +268,26 @@ export function OutputPanel({
             {currentDebugStep
               ? `Step ${debugStepIndex + 1}/${debugTrace.steps.length} · Line ${currentDebugStep.line}`
               : 'Debug'}
+          </span>
+        </span>
+      );
+    }
+    if (effectiveTab === 'cases' && hasTestResults) {
+      const passed = testCaseResults.filter((r) => r.passed).length;
+      const allPassed = passed === testCaseResults.length;
+      return (
+        <span
+          className={`flex items-center gap-1.5 text-xs font-medium ${
+            allPassed ? 'text-emerald-400' : 'text-rose-400'
+          }`}
+        >
+          {allPassed ? (
+            <CheckCircle2 className="w-3.5 h-3.5" />
+          ) : (
+            <XCircle className="w-3.5 h-3.5" />
+          )}
+          <span>
+            {passed}/{testCaseResults.length} Passed
           </span>
         </span>
       );
@@ -204,6 +334,14 @@ export function OutputPanel({
     }
   };
 
+  const selectedCaseResult =
+    hasTestResults
+      ? testCaseResults.find((r) => r.caseId === selectedCaseId) ?? testCaseResults[0]
+      : null;
+  const selectedCaseMeta = selectedCaseResult
+    ? testCases.find((tc) => tc.id === selectedCaseResult.caseId)
+    : null;
+
   return (
     <div className="flex flex-col h-full rounded-lg border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] overflow-hidden">
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--cf-border)] bg-[var(--cf-bg-panel)] shrink-0">
@@ -212,7 +350,7 @@ export function OutputPanel({
             {isDebugActive ? 'Output & Observer' : 'Output'}
           </h2>
           {renderStatusBadge()}
-          {!isDebugActive && result && !isRunning && (
+          {!isDebugActive && effectiveTab !== 'cases' && result && !isRunning && (
             <div className="flex items-center gap-2 text-xs text-[var(--cf-text-muted)] font-mono tabular-nums truncate">
               {language.executionMode === 'compiled' && result.status !== 'compile_error' ? (
                 result.compileDurationMs === 0 ? (
@@ -256,6 +394,20 @@ export function OutputPanel({
                   >
                     Output
                   </button>
+                  {(hasTestResults || isRunningCases) && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('cases')}
+                      className={`flex items-center gap-1 px-2 py-0.5 text-xs font-medium rounded transition-colors ${
+                        effectiveTab === 'cases'
+                          ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
+                          : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                      }`}
+                    >
+                      <FlaskConical className="w-3 h-3 text-sky-400" />
+                      <span>Cases</span>
+                    </button>
+                  )}
                   {language.executionMode === 'compiled' && (
                     <button
                       type="button"
@@ -312,7 +464,7 @@ export function OutputPanel({
               <button
                 type="button"
                 onClick={isDebugActive ? onExitDebug : onClear}
-                disabled={!result && !debugTrace}
+                disabled={!result && !debugTrace && !hasTestResults}
                 title={isDebugActive ? 'Clear debug view' : 'Clear output'}
                 className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-[var(--cf-border)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
               >
@@ -343,8 +495,8 @@ export function OutputPanel({
             </div>
           ) : isDebugActive && debugTrace ? (
             <div className="flex flex-col h-full min-h-0 divide-y divide-[var(--cf-border)]">
-              {/* Top: Step-by-Step Live Output */}
-              <div className="p-3 space-y-2 font-mono text-xs overflow-auto max-h-[48%]">
+              {/* Top: Step-by-Step Live Output & Call Stack */}
+              <div className="p-3 space-y-2 font-mono text-xs overflow-auto max-h-[42%]">
                 <div className="flex items-center justify-between text-[11px] font-sans font-semibold text-[var(--cf-text-muted)]">
                   <span>Step Output</span>
                   {currentDebugStep && (
@@ -353,6 +505,34 @@ export function OutputPanel({
                     </span>
                   )}
                 </div>
+
+                {currentDebugStep?.callStack && currentDebugStep.callStack.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pb-1 text-[11px] font-mono">
+                    <span className="inline-flex items-center gap-1 text-[var(--cf-text-muted)] font-sans font-medium mr-0.5">
+                      <Layers className="w-3 h-3 text-amber-400" />
+                      <span>Stack:</span>
+                    </span>
+                    {currentDebugStep.callStack.map((frame, idx) => {
+                      const isTop = idx === currentDebugStep.callStack!.length - 1;
+                      return (
+                        <div key={`${frame.functionName}-${idx}`} className="inline-flex items-center gap-1">
+                          {idx > 0 && (
+                            <ArrowRight className="w-3 h-3 text-[var(--cf-text-muted)]" />
+                          )}
+                          <span
+                            className={`px-1.5 py-0.5 rounded border transition-all duration-200 ${
+                              isTop
+                                ? 'border-amber-500/50 bg-amber-500/15 text-amber-300 font-semibold'
+                                : 'border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-muted)]'
+                            }`}
+                          >
+                            {frame.functionName}:L{frame.line}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {debugTrace.errorMessage && debugTrace.status !== 'succeeded' && (
                   <div className="p-2 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400">
@@ -398,8 +578,84 @@ export function OutputPanel({
                 )}
               </div>
 
-              {/* Bottom: Variable Observer */}
-              <div className="flex-1 min-h-0 p-3 flex flex-col gap-2 overflow-auto">
+              {/* Bottom: Watch Expressions, Variables & Pointer/Array Memory View */}
+              <div className="flex-1 min-h-0 p-3 flex flex-col gap-3 overflow-auto">
+                {/* Watch Expressions */}
+                {onAddWatch && (
+                  <div className="space-y-1.5">
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const trimmed = watchDraft.trim();
+                        if (!trimmed) return;
+                        onAddWatch(trimmed);
+                        setWatchDraft('');
+                      }}
+                      className="flex items-center gap-1.5"
+                    >
+                      <input
+                        type="text"
+                        value={watchDraft}
+                        onChange={(e) => setWatchDraft(e.target.value)}
+                        placeholder="Add watch expression (e.g. total, arr[i], *p, a + b)..."
+                        aria-label="Watch expression input"
+                        className="flex-1 px-2.5 py-1 text-xs font-mono rounded border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-primary)] focus:outline-none focus:border-sky-500"
+                      />
+                      <button
+                        type="submit"
+                        className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] hover:bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)] shrink-0"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Watch</span>
+                      </button>
+                    </form>
+
+                    {watchEvaluations.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {watchEvaluations.map((w) => {
+                          const prevVal = prevWatchValues.get(w.expression);
+                          const watchChanged =
+                            !w.error && prevVal !== undefined && prevVal !== w.value;
+                          return (
+                            <div
+                              key={w.expression}
+                              className={`cf-var-row flex items-center justify-between gap-2 px-2.5 py-1 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] font-mono text-xs ${
+                                watchChanged ? `cf-var-changed-${stepParity}` : ''
+                              }`}
+                            >
+                              <span className="text-sky-400 truncate">{w.expression}</span>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`truncate px-1 py-0.5 rounded transition-colors duration-200 ${
+                                    w.error
+                                      ? 'text-[var(--cf-text-muted)] italic'
+                                      : watchChanged
+                                        ? `text-sky-300 font-semibold cf-var-val-${stepParity}`
+                                        : 'text-emerald-400 font-semibold'
+                                  }`}
+                                >
+                                  {w.value}
+                                </span>
+                                {onRemoveWatch && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onRemoveWatch(w.expression)}
+                                    title={`Remove watch ${w.expression}`}
+                                    aria-label={`Remove watch ${w.expression}`}
+                                    className="text-[var(--cf-text-muted)] hover:text-rose-400 shrink-0"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--cf-text-muted)]">
                   <span className="flex items-center gap-1.5">
                     <Eye className="w-3.5 h-3.5 text-sky-400" />
@@ -421,44 +677,260 @@ export function OutputPanel({
                     No local variables in scope at Line {currentDebugStep.line}.
                   </div>
                 ) : (
-                  <div className="border border-[var(--cf-border)] rounded-md overflow-hidden">
-                    <table className="w-full text-left border-collapse font-mono text-xs">
-                      <thead>
-                        <tr className="bg-[var(--cf-bg-panel)] border-b border-[var(--cf-border)] text-[11px] text-[var(--cf-text-muted)]">
-                          <th className="px-2.5 py-1.5 font-medium">Variable</th>
-                          <th className="px-2.5 py-1.5 font-medium">Value</th>
-                          <th className="px-2.5 py-1.5 font-medium">Type</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--cf-border)]/60">
-                        {currentDebugStep.locals.map((v) => (
-                          <tr
-                            key={v.name}
-                            className={v.changed ? 'cf-var-changed' : 'bg-transparent'}
-                          >
-                            <td className="px-2.5 py-1.5 font-semibold text-sky-400 whitespace-nowrap">
-                              <span className="inline-flex items-center gap-1.5">
-                                <span>{v.name}</span>
-                                {v.changed && (
-                                  <span className="px-1 py-0.2 rounded text-[9px] font-sans uppercase tracking-wider bg-amber-500/20 text-amber-400 border border-amber-500/30">
-                                    changed
-                                  </span>
-                                )}
-                              </span>
-                            </td>
-                            <td className="px-2.5 py-1.5 text-[var(--cf-text-primary)] break-all">
-                              {v.value}
-                            </td>
-                            <td className="px-2.5 py-1.5 text-[var(--cf-text-muted)] whitespace-nowrap">
-                              {v.type}
-                            </td>
+                  <div className="space-y-2.5">
+                    <div className="border border-[var(--cf-border)] rounded-md overflow-hidden">
+                      <table className="w-full text-left border-collapse font-mono text-xs">
+                        <thead>
+                          <tr className="bg-[var(--cf-bg-panel)] border-b border-[var(--cf-border)] text-[11px] text-[var(--cf-text-muted)]">
+                            <th className="px-2.5 py-1.5 font-medium">Variable</th>
+                            <th className="px-2.5 py-1.5 font-medium">Value</th>
+                            <th className="px-2.5 py-1.5 font-medium">Type</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--cf-border)]/60">
+                          {currentDebugStep.locals.map((v) => {
+                            const prevVal = prevLocalValues.get(v.name);
+                            const hasPrevDiff =
+                              Boolean(v.changed) &&
+                              prevVal !== undefined &&
+                              prevVal !== v.value &&
+                              prevVal.length <= 24 &&
+                              v.value.length <= 40;
+                            return (
+                              <tr
+                                key={v.name}
+                                className={`cf-var-row ${
+                                  v.changed ? `cf-var-changed-${stepParity}` : 'bg-transparent'
+                                }`}
+                              >
+                                <td className="px-2.5 py-1.5 font-semibold text-sky-400 whitespace-nowrap">
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span>{v.name}</span>
+                                    {v.changed && (
+                                      <span className="px-1 py-0.2 rounded text-[9px] font-sans uppercase tracking-wider bg-sky-500/20 text-sky-300 border border-sky-500/35 transition-opacity duration-200">
+                                        updated
+                                      </span>
+                                    )}
+                                  </span>
+                                </td>
+                                <td className="px-2.5 py-1.5 text-[var(--cf-text-primary)] break-all">
+                                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                                    {hasPrevDiff && (
+                                      <span className="text-[11px] text-[var(--cf-text-muted)] line-through opacity-75">
+                                        {prevVal}
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`rounded transition-colors duration-200 ${
+                                        v.changed
+                                          ? `px-1.5 py-0.5 font-semibold text-[var(--cf-text-primary)] cf-var-val-${stepParity}`
+                                          : ''
+                                      }`}
+                                    >
+                                      {v.value}
+                                    </span>
+                                  </span>
+                                </td>
+                                <td className="px-2.5 py-1.5 text-[var(--cf-text-muted)] whitespace-nowrap">
+                                  {v.type}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Visual Pointer & Array Memory View */}
+                    {memoryCards.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-[var(--cf-text-muted)]">
+                          Memory &amp; Pointers View
+                        </div>
+                        <div className="space-y-2">
+                          {memoryCards.map(({ variable, shape }) => {
+                            const prevShape = prevMemoryShapes.get(variable.name);
+                            if (shape.kind === 'pointer') {
+                              const ptrChanged =
+                                Boolean(variable.changed) ||
+                                (prevShape?.kind === 'pointer' && prevShape.target !== shape.target);
+                              return (
+                                <div
+                                  key={`mem-${variable.name}`}
+                                  className={`cf-var-row flex items-center gap-2 p-2 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] font-mono text-xs ${
+                                    ptrChanged ? `cf-mem-changed-${stepParity}` : ''
+                                  }`}
+                                >
+                                  <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-400 font-semibold">
+                                    *{variable.name}
+                                  </span>
+                                  <ArrowRight className="w-3.5 h-3.5 text-[var(--cf-text-muted)] shrink-0" />
+                                  <span
+                                    className={`px-2 py-0.5 rounded border transition-colors duration-200 ${
+                                      shape.isNull
+                                        ? 'border-rose-500/30 bg-rose-500/10 text-rose-400'
+                                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                                    }`}
+                                  >
+                                    {shape.target}
+                                  </span>
+                                </div>
+                              );
+                            }
+                            if (shape.kind === 'array') {
+                              const prevElements =
+                                prevShape?.kind === 'array' ? prevShape.elements : null;
+                              return (
+                                <div
+                                  key={`mem-${variable.name}`}
+                                  className="p-2 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] space-y-1.5 font-mono text-xs"
+                                >
+                                  <div className="flex items-center justify-between text-[11px]">
+                                    <span className="text-sky-400 font-semibold">
+                                      {variable.name}
+                                    </span>
+                                    <span className="text-[var(--cf-text-muted)]">
+                                      [{shape.elements.length}
+                                      {shape.truncated ? '+' : ''} cells]
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {shape.elements.map((cell, idx) => {
+                                      const cellChanged =
+                                        prevElements !== null &&
+                                        prevElements[idx] !== undefined &&
+                                        prevElements[idx] !== cell;
+                                      return (
+                                        <div
+                                          key={`${variable.name}-${idx}`}
+                                          className={`cf-var-row flex flex-col items-center min-w-[2.2rem] px-1.5 py-1 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] ${
+                                            cellChanged ? `cf-mem-changed-${stepParity}` : ''
+                                          }`}
+                                        >
+                                          <span className="text-[9px] text-[var(--cf-text-muted)]">
+                                            [{idx}]
+                                          </span>
+                                          <span
+                                            className={`font-medium ${
+                                              cellChanged
+                                                ? 'text-sky-300'
+                                                : 'text-[var(--cf-text-primary)]'
+                                            }`}
+                                          >
+                                            {cell}
+                                          </span>
+                                        </div>
+                                      );
+                                    })}
+                                    {shape.truncated && (
+                                      <div className="flex items-center px-2 text-[var(--cf-text-muted)]">
+                                        ...
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            }
+                            return null;
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
+            </div>
+          ) : effectiveTab === 'cases' ? (
+            <div className="p-3 space-y-3 text-xs">
+              {isRunningCases ? (
+                <div className="p-3 font-mono text-sky-400 flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Running {testCases.length} test case(s)...</span>
+                </div>
+              ) : !selectedCaseResult ? (
+                <div className="text-[var(--cf-text-muted)]">
+                  Add expected outputs in the Test Cases panel and click Run All.
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap gap-1.5">
+                    {testCaseResults.map((res, idx) => {
+                      const meta = testCases.find((tc) => tc.id === res.caseId);
+                      const isSel = res.caseId === selectedCaseResult.caseId;
+                      return (
+                        <button
+                          key={res.caseId}
+                          type="button"
+                          onClick={() => setSelectedCaseId(res.caseId)}
+                          className={`flex items-center gap-1.5 px-2.5 py-1 rounded border font-mono text-xs transition-colors ${
+                            isSel
+                              ? 'border-sky-500/70 bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)] font-semibold'
+                              : 'border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                          }`}
+                        >
+                          {res.passed ? (
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                          ) : (
+                            <XCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                          )}
+                          <span>{meta?.name ?? `Case ${idx + 1}`}</span>
+                          <span className="text-[10px] opacity-75">{res.durationMs}ms</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {selectedCaseResult.compileOutput && (
+                    <pre className="p-2.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400 font-mono whitespace-pre-wrap break-words">
+                      {selectedCaseResult.compileOutput}
+                    </pre>
+                  )}
+
+                  {selectedCaseResult.errorMessage && (
+                    <div className="p-2 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400 font-mono">
+                      {selectedCaseResult.errorMessage}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 font-mono">
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-[var(--cf-text-muted)]">
+                        Expected Output
+                      </div>
+                      <pre
+                        className={`p-2.5 rounded border min-h-[4rem] max-h-56 overflow-auto ${wrapClass} border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-primary)]`}
+                      >
+                        {selectedCaseMeta?.expectedOutput || '(empty expected output)'}
+                      </pre>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-[var(--cf-text-muted)]">
+                        Actual Output
+                      </div>
+                      <pre
+                        className={`p-2.5 rounded border min-h-[4rem] max-h-56 overflow-auto ${wrapClass} ${
+                          selectedCaseResult.passed
+                            ? 'border-emerald-500/40 bg-emerald-500/5 text-[var(--cf-text-primary)]'
+                            : 'border-rose-500/40 bg-rose-500/5 text-rose-300'
+                        }`}
+                      >
+                        {selectedCaseResult.stdout || '(no stdout)'}
+                      </pre>
+                    </div>
+                  </div>
+
+                  {selectedCaseResult.stderr && (
+                    <div className="space-y-1 font-mono">
+                      <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-rose-400">
+                        Standard Error (stderr)
+                      </div>
+                      <pre className={`p-2 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400 ${wrapClass}`}>
+                        {selectedCaseResult.stderr}
+                      </pre>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           ) : isRunning ? (
             <div className="p-4 text-xs font-mono text-[var(--cf-text-muted)]">
@@ -699,4 +1171,4 @@ export function OutputPanel({
       )}
     </div>
   );
-}
+});

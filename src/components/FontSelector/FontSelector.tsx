@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, Type } from 'lucide-react';
 import { EDITOR_FONT_OPTIONS, findFontOption } from '../../utils/editorFonts';
 
@@ -7,7 +7,7 @@ interface FontSelectorProps {
   onSelectFont: (fontId: string) => void;
 }
 
-export function FontSelector({ fontFamily, onSelectFont }: FontSelectorProps) {
+export const FontSelector = memo(function FontSelector({ fontFamily, onSelectFont }: FontSelectorProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -90,4 +90,4 @@ export function FontSelector({ fontFamily, onSelectFont }: FontSelectorProps) {
       )}
     </div>
   );
-}
+});

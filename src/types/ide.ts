@@ -112,12 +112,19 @@ export interface DebugVariable {
   changed?: boolean;
 }
 
+export interface DebugCallFrame {
+  functionName: string;
+  line: number;
+  depth?: number;
+}
+
 export interface DebugStep {
   stepIndex: number;
   line: number;
   event: 'line' | 'call' | 'return' | 'exception';
   functionName: string;
   locals: DebugVariable[];
+  callStack?: DebugCallFrame[];
   stdout: string;
   stderr: string;
 }
@@ -177,6 +184,7 @@ export interface AppSettings {
   defaultLanguage: string;
   defaultTimeoutMs: number;
   customPaths: Record<string, string>;
+  customStarterCode?: Record<string, string>;
   snippetStoragePath: string;
   updateFeedUrl?: string;
 }
@@ -205,6 +213,24 @@ export interface SystemStorageInfo {
   backendKind: 'tauri' | 'local-node' | 'browser-builtin';
 }
 
+export interface TestCaseItem {
+  id: string;
+  name: string;
+  stdin: string;
+  expectedOutput: string;
+}
+
+export interface TestCaseRunResult {
+  caseId: string;
+  status: ExecutionStatus;
+  passed: boolean;
+  stdout: string;
+  stderr: string;
+  compileOutput: string;
+  durationMs: number;
+  errorMessage: string | null;
+}
+
 export interface EditorTab {
   id: string;
   index: number;
@@ -215,6 +241,10 @@ export interface EditorTab {
   activeSnippetId: string | null;
   result: ExecutionResult | null;
   debugTrace?: DebugTraceResult | null;
+  breakpoints?: number[];
+  inputMode?: 'stdin' | 'testcases';
+  testCases?: TestCaseItem[];
+  testCaseResults?: TestCaseRunResult[];
 }
 
 export type DownloadTargetId = 'win' | 'macos' | 'linux' | 'source';
