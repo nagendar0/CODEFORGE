@@ -236,6 +236,8 @@ export interface EditorTab {
   id: string;
   index: number;
   languageId: string;
+  title?: string;
+  isScratchpad?: boolean;
   code: string;
   stdin: string;
   savedCodeSnapshot: string;

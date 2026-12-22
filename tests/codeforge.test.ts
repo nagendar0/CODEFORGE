@@ -1801,4 +1801,121 @@ describe('C/C++ Offline Correctness Regressions (vs native gcc/g++)', () => {
       await run('#include <bits/stdc++.h>\nusing namespace std;\nint main(){ vector<long long> v = {10000000000LL, 20000000000LL}; cout << accumulate(v.begin(), v.end(), 0LL) << " " << labs(-5L) << "\\n"; }'),
     ).toBe('30000000000 5\n');
   });
+
+  it('computes exact 64-bit signed & unsigned integer arithmetic beyond 2^53', async () => {
+    const { executeInBrowserDirect, debugInBrowser } = await import('../src/utils/browserRuntime');
+    const run = async (code: string, stdin = '', languageId: 'c' | 'cpp' = 'cpp') => {
+      const res = await executeInBrowserDirect({
+        jobId: `int64-${Math.random().toString(36).slice(2, 8)}`,
+        languageId,
+        code,
+        stdin,
+        timeoutMs: 4000,
+      });
+      expect(res.status, res.compileOutput || res.stderr || res.errorMessage || '').toBe('succeeded');
+      return res.stdout;
+    };
+
+    // Beyond 2^53 addition, multiplication, shift, unsigned max, LLONG_MAX/MIN
+    expect(
+      await run(`#include <iostream>
+#include <climits>
+#include <limits>
+#include <string>
+#include <numeric>
+#include <sstream>
+#include <vector>
+#include <set>
+using namespace std;
+int main() {
+  long long a = 9007199254740993LL;
+  long long b = a + 1LL;
+  long long c = a + 2;
+  long long bigShift = 1LL << 60;
+  unsigned long long umax = ULLONG_MAX;
+  unsigned long long uwrap = (unsigned long long)(-1LL);
+  long long s1 = stoll("9223372036854775806");
+  unsigned long long s2 = stoull("18446744073709551615");
+  long long cinVal;
+  cin >> cinVal;
+  stringstream ss("9007199254740995");
+  long long ssVal = 0;
+  ss >> ssVal;
+  vector<long long> nums = {9007199254740993LL, 2LL, 4LL};
+  long long total = accumulate(nums.begin(), nums.end(), 0LL);
+  set<long long> uniq = {9007199254740993LL, 9007199254740994LL, 9007199254740993LL};
+  cout << b << "|" << c << "|" << bigShift << "|" << LLONG_MAX << "|" << LLONG_MIN << "|"
+       << umax << "|" << uwrap << "|" << (s1 + 1LL) << "|" << (s2 == ULLONG_MAX) << "|"
+       << (cinVal + 1LL) << "|" << (ssVal == 9007199254740995LL) << "|"
+       << total << "|" << uniq.size() << "|"
+       << numeric_limits<unsigned long long>::max() << "\\n";
+  return 0;
+}`, '9007199254740997'),
+    ).toBe(
+      '9007199254740994|9007199254740995|1152921504606846976|9223372036854775807|-9223372036854775808|18446744073709551615|18446744073709551615|9223372036854775807|1|9007199254740998|1|9007199254740999|2|18446744073709551615\n',
+    );
+
+    // Pure C printf/scanf with %lld/%llu beyond 2^53 and mixed int/double ops
+    expect(
+      await run(`#include <stdio.h>
+int main() {
+  long long x = 0;
+  unsigned long long y = 0;
+  scanf("%lld %llu", &x, &y);
+  printf("%lld %llu %d\\n", x + 1LL, y, (x + 1LL) > x);
+  return 0;
+}`, '9007199254740993 18446744073709551615', 'c'),
+    ).toBe('9007199254740994 18446744073709551615 1\n');
+
+    // Exact gcd / lcm / llabs / compound ops / debugger formatting without BigInt JSON crash
+    const dbgCode = `#include <bits/stdc++.h>
+using namespace std;
+int main() {
+  long long x = 9007199254740993LL;
+  x += 1;
+  long long g = gcd(1000000000000000000LL, 250000000000000000LL);
+  long long ab = llabs(-9007199254740995LL);
+  cout << x << " " << g << " " << ab << "\\n";
+  return 0;
+}`;
+    const dbgRes = await debugInBrowser({
+      jobId: 'int64-dbg',
+      languageId: 'cpp',
+      code: dbgCode,
+      stdin: '',
+      timeoutMs: 4000,
+    });
+    expect(dbgRes.status, dbgRes.errorMessage || '').toBe('succeeded');
+    expect(dbgRes.stdout).toBe('9007199254740994 250000000000000000 9007199254740995\n');
+    expect(
+      dbgRes.steps.some((s) => s.locals.some((v) => v.name === 'x' && v.value === '9007199254740994')),
+    ).toBe(true);
+  });
+
+  it('classifies competitive-programming verdicts and builds aligned side-by-side output diffs', async () => {
+    const { buildOutputDiff, getExecutionVerdict, getTestCaseVerdict } = await import(
+      '../src/utils/testCases'
+    );
+
+    expect(getTestCaseVerdict({ status: 'succeeded', passed: true })).toBe('AC');
+    expect(getTestCaseVerdict({ status: 'succeeded', passed: false })).toBe('WA');
+    expect(getTestCaseVerdict({ status: 'timed_out', passed: false })).toBe('TLE');
+    expect(getTestCaseVerdict({ status: 'runtime_error', passed: false })).toBe('RE');
+    expect(getTestCaseVerdict({ status: 'compile_error', passed: false })).toBe('CE');
+    expect(getExecutionVerdict('succeeded')).toBe('AC');
+    expect(getExecutionVerdict('timed_out')).toBe('TLE');
+    expect(getExecutionVerdict('terminated')).toBeNull();
+
+    const changedDiff = buildOutputDiff('1\n2\n3\n', '1\n9\n3\n4\n');
+    expect(changedDiff.firstDiffLine).toBe(2);
+    expect(changedDiff.mismatchCount).toBe(2);
+    expect(changedDiff.hasTrailingWhitespaceOnlyDiff).toBe(false);
+    expect(changedDiff.rows.map((r) => r.status)).toEqual(['match', 'changed', 'match', 'extra']);
+
+    const wsDiff = buildOutputDiff('alpha\nbeta\n', 'alpha  \nbeta\n');
+    expect(wsDiff.mismatchCount).toBe(0);
+    expect(wsDiff.firstDiffLine).toBeNull();
+    expect(wsDiff.hasTrailingWhitespaceOnlyDiff).toBe(true);
+    expect(wsDiff.rows[0].status).toBe('whitespace');
+  });
 });

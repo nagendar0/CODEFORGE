@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleDot,
+  Copy,
   FastForward,
   Gauge,
   Maximize2,
@@ -56,6 +57,8 @@ interface CodeEditorPaneProps {
   onSelectTab: (tabId: string) => void;
   onAddTab: () => void;
   onCloseTab: (tabId: string) => void;
+  onRenameTab?: (tabId: string, title: string) => void;
+  onDuplicateTab?: (tabId: string) => void;
   onChange: (value: string) => void;
   onSave: () => void;
   onReset: () => void;
@@ -101,6 +104,8 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   onSelectTab,
   onAddTab,
   onCloseTab,
+  onRenameTab,
+  onDuplicateTab,
   onChange,
   onSave,
   onReset,
@@ -128,6 +133,8 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   const activeSafeLineRef = useRef<number | null>(null);
   const [diagnostics, setDiagnostics] = useState<LiveDiagnostic[]>([]);
   const [editorMountedTick, setEditorMountedTick] = useState(0);
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [editingTabTitle, setEditingTabTitle] = useState('');
   const [vimStatus, setVimStatus] = useState<VimStatusState>({
     mode: 'NORMAL',
     commandBuffer: '',
@@ -457,9 +464,23 @@ export const CodeEditorPane = memo(function CodeEditorPane({
                 const snippetTitle = tab.activeSnippetId
                   ? snippetTitlesById[tab.activeSnippetId]
                   : undefined;
-                const label = snippetTitle
-                  ? snippetTitle
-                  : `${tab.index} · ${tabLang?.shortName ?? tab.languageId}`;
+                const isScratchpad = Boolean(!tab.activeSnippetId && tab.isScratchpad);
+                const customTitle = tab.title?.trim();
+                const label = customTitle
+                  ? customTitle
+                  : snippetTitle
+                    ? snippetTitle
+                    : isScratchpad
+                      ? `Scratch ${tab.index}`
+                      : `${tab.index} · ${tabLang?.shortName ?? tab.languageId}`;
+                const isEditing = editingTabId === tab.id;
+
+                const commitRename = () => {
+                  if (onRenameTab) {
+                    onRenameTab(tab.id, editingTabTitle.trim());
+                  }
+                  setEditingTabId(null);
+                };
 
                 return (
                   <div
@@ -467,31 +488,78 @@ export const CodeEditorPane = memo(function CodeEditorPane({
                     ref={isActive ? activeTabElementRef : undefined}
                     role="tab"
                     aria-selected={isActive}
-                    className={`flex items-center gap-1 px-2 py-1 rounded-md border text-xs transition-colors shrink-0 max-w-[140px] ${
+                    className={`group flex items-center gap-1 px-2 py-1 rounded-md border text-xs transition-colors shrink-0 max-w-[175px] ${
                       isActive
                         ? 'border-sky-500/60 bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)] font-medium'
-                        : 'border-[var(--cf-border)] bg-[var(--cf-bg-app)]/60 text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]/60'
+                        : isScratchpad
+                          ? 'border-dashed border-[var(--cf-border)] bg-[var(--cf-bg-app)]/50 text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]/60'
+                          : 'border-[var(--cf-border)] bg-[var(--cf-bg-app)]/60 text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]/60'
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => onSelectTab(tab.id)}
-                      title={
-                        snippetTitle
-                          ? `${snippetTitle} (${tabLang?.name ?? tab.languageId})`
-                          : `${tabLang?.name ?? tab.languageId} · Slide ${tab.index}`
-                      }
-                      className="flex items-center gap-1.5 min-w-0 truncate text-left"
-                    >
-                      <span className="truncate font-mono">{label}</span>
-                      {tabDirty && (
-                        <span
-                          aria-label="Unsaved changes"
-                          className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
-                        />
-                      )}
-                    </button>
-                    {tabs.length > 1 && (
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        autoFocus
+                        value={editingTabTitle}
+                        onChange={(e) => setEditingTabTitle(e.target.value)}
+                        onBlur={commitRename}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            commitRename();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingTabId(null);
+                          }
+                        }}
+                        aria-label="Rename tab"
+                        className="w-24 px-1 py-0 text-xs font-mono rounded border border-sky-500/60 bg-[var(--cf-bg-app)] text-[var(--cf-text-primary)] focus:outline-none"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onSelectTab(tab.id)}
+                        onDoubleClick={() => {
+                          if (!onRenameTab) return;
+                          setEditingTabId(tab.id);
+                          setEditingTabTitle(customTitle ?? label);
+                        }}
+                        title={
+                          snippetTitle
+                            ? `${snippetTitle} (${tabLang?.name ?? tab.languageId}) · Double-click to rename`
+                            : `${tabLang?.name ?? tab.languageId} · ${isScratchpad ? 'Unsaved scratchpad' : `Tab ${tab.index}`} · Double-click to rename`
+                        }
+                        className="flex items-center gap-1.5 min-w-0 truncate text-left"
+                      >
+                        <span className={`truncate font-mono ${isScratchpad && !customTitle ? 'italic' : ''}`}>
+                          {label}
+                        </span>
+                        {tabDirty && (
+                          <span
+                            aria-label="Unsaved changes"
+                            title="Unsaved changes"
+                            className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                          />
+                        )}
+                      </button>
+                    )}
+                    {onDuplicateTab && !isEditing && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDuplicateTab(tab.id);
+                        }}
+                        aria-label={`Duplicate ${label}`}
+                        title="Duplicate tab"
+                        className={`p-0.5 rounded text-[var(--cf-text-muted)] hover:text-sky-400 hover:bg-[var(--cf-bg-panel)] transition-opacity shrink-0 ${
+                          isActive ? 'opacity-75 hover:opacity-100' : 'opacity-0 group-hover:opacity-75 hover:!opacity-100'
+                        }`}
+                      >
+                        <Copy className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    {tabs.length > 1 && !isEditing && (
                       <button
                         type="button"
                         onClick={(e) => {

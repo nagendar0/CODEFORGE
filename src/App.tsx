@@ -432,6 +432,8 @@ export default function App() {
                     ? t.savedCodeSnapshot
                     : LANGUAGE_MAP[t.languageId].starterCode,
                 activeSnippetId: t.activeSnippetId ?? null,
+                title: typeof t.title === 'string' && t.title.trim() ? t.title.trim() : undefined,
+                isScratchpad: Boolean(t.isScratchpad || !t.activeSnippetId),
                 breakpoints: Array.isArray(t.breakpoints)
                   ? t.breakpoints.filter((b): b is number => typeof b === 'number' && b > 0)
                   : [],
@@ -723,10 +725,61 @@ export default function App() {
     setIsDebugPlaying(false);
     const nextIndex = tabs.reduce((max, t) => Math.max(max, t.index), 0) + 1;
     const defaultLangId = LANGUAGE_MAP[settings.defaultLanguage] ? settings.defaultLanguage : 'cpp';
-    const nextTab = createTab(nextIndex, defaultLangId, undefined, settings.customStarterCode);
+    const nextTab = createTab(
+      nextIndex,
+      defaultLangId,
+      { isScratchpad: true },
+      settings.customStarterCode,
+    );
     setTabs((prev) => [...prev, nextTab]);
     setActiveTabId(nextTab.id);
   }, [tabs, settings.defaultLanguage, settings.customStarterCode]);
+
+  const handleRenameTab = useCallback(
+    (tabId: string, nextTitle: string) => {
+      const cleaned = nextTitle.trim();
+      updateTabById(tabId, (t) => ({
+        ...t,
+        title: cleaned.length > 0 ? cleaned.slice(0, 48) : undefined,
+      }));
+    },
+    [updateTabById],
+  );
+
+  const handleDuplicateTab = useCallback(
+    (tabId: string) => {
+      setIsDebugPlaying(false);
+      setTabs((prev) => {
+        const src = prev.find((t) => t.id === tabId);
+        if (!src) return prev;
+        const nextIndex = prev.reduce((max, t) => Math.max(max, t.index), 0) + 1;
+        const baseTitle = src.title?.trim() || (src.isScratchpad ? `Scratch ${src.index}` : undefined);
+        const dup = createTab(nextIndex, src.languageId, {
+          title: baseTitle ? `${baseTitle} copy` : undefined,
+          isScratchpad: true,
+          code: src.code,
+          stdin: src.stdin,
+          savedCodeSnapshot: src.code,
+          activeSnippetId: null,
+          breakpoints: [...(src.breakpoints ?? [])],
+          inputMode: src.inputMode ?? 'stdin',
+          testCases: (src.testCases ?? []).map((tc) => ({ ...tc })),
+        });
+        setActiveTabId(dup.id);
+        return [...prev, dup];
+      });
+    },
+    [],
+  );
+
+  const handleCloseOtherTabs = useCallback((keepTabId: string) => {
+    setTabs((prev) => {
+      const keep = prev.find((t) => t.id === keepTabId);
+      if (!keep || prev.length <= 1) return prev;
+      setActiveTabId(keep.id);
+      return [keep];
+    });
+  }, []);
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
@@ -1834,10 +1887,17 @@ export default function App() {
       },
       {
         id: 'new-tab',
-        title: 'New Editor Tab',
+        title: 'New Scratchpad Tab',
         category: 'Workspace',
-        keywords: ['tab', 'file', 'create'],
+        keywords: ['tab', 'scratchpad', 'file', 'create'],
         run: handleAddTabAction,
+      },
+      {
+        id: 'duplicate-tab',
+        title: 'Duplicate Active Tab',
+        category: 'Workspace',
+        keywords: ['tab', 'clone', 'copy', 'scratchpad'],
+        run: () => handleDuplicateTab(activeTab.id),
       },
       ...(tabs.length > 1
         ? [
@@ -1846,6 +1906,13 @@ export default function App() {
               title: 'Close Active Tab',
               category: 'Workspace',
               run: () => handleCloseTab(activeTab.id),
+            },
+            {
+              id: 'close-other-tabs',
+              title: 'Close Other Tabs',
+              category: 'Workspace',
+              keywords: ['tab', 'cleanup'],
+              run: () => handleCloseOtherTabs(activeTab.id),
             },
           ]
         : []),
@@ -1950,7 +2017,9 @@ export default function App() {
     handleToggleVimMode,
     handleToggleFullscreen,
     handleAddTabAction,
+    handleDuplicateTab,
     handleCloseTab,
+    handleCloseOtherTabs,
     handleSaveShortcut,
     handleOpenSnippets,
     handleReset,
@@ -2290,6 +2359,8 @@ export default function App() {
             onSelectTab={handleSelectTab}
             onAddTab={handleAddTabAction}
             onCloseTab={handleCloseTab}
+            onRenameTab={handleRenameTab}
+            onDuplicateTab={handleDuplicateTab}
             onChange={handleCodeChange}
             onSave={handleSaveShortcut}
             onReset={handleReset}

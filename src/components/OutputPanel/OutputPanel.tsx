@@ -36,6 +36,20 @@ import {
   parseVariableMemoryShape,
 } from '../../utils/debugWatch';
 import { isRuntimeActive } from '../../utils/runtimeStatus';
+import {
+  buildOutputDiff,
+  getExecutionVerdict,
+  getTestCaseVerdict,
+  type TestVerdict,
+} from '../../utils/testCases';
+
+const VERDICT_STYLES: Record<TestVerdict, string> = {
+  AC: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400',
+  WA: 'border-rose-500/40 bg-rose-500/15 text-rose-400',
+  TLE: 'border-amber-500/40 bg-amber-500/15 text-amber-400',
+  RE: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+  CE: 'border-orange-500/40 bg-orange-500/15 text-orange-400',
+};
 
 interface OutputPanelProps {
   language: LanguageDefinition;
@@ -97,6 +111,7 @@ export const OutputPanel = memo(function OutputPanel({
   const [wrapOutput, setWrapOutput] = useState(true);
   const [watchDraft, setWatchDraft] = useState('');
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
+  const [caseViewMode, setCaseViewMode] = useState<'diff' | 'raw' | null>(null);
 
   const hasTestResults = testCaseResults.length > 0;
   useEffect(() => {
@@ -275,24 +290,30 @@ export const OutputPanel = memo(function OutputPanel({
     if (effectiveTab === 'cases' && hasTestResults) {
       const passed = testCaseResults.filter((r) => r.passed).length;
       const allPassed = passed === testCaseResults.length;
+      const worstVerdict: TestVerdict = allPassed
+        ? 'AC'
+        : testCaseResults.some((r) => getTestCaseVerdict(r) === 'CE')
+          ? 'CE'
+          : testCaseResults.some((r) => getTestCaseVerdict(r) === 'TLE')
+            ? 'TLE'
+            : testCaseResults.some((r) => getTestCaseVerdict(r) === 'RE')
+              ? 'RE'
+              : 'WA';
       return (
-        <span
-          className={`flex items-center gap-1.5 text-xs font-medium ${
-            allPassed ? 'text-emerald-400' : 'text-rose-400'
-          }`}
-        >
-          {allPassed ? (
-            <CheckCircle2 className="w-3.5 h-3.5" />
-          ) : (
-            <XCircle className="w-3.5 h-3.5" />
-          )}
-          <span>
+        <span className="flex items-center gap-1.5 text-xs font-medium">
+          <span
+            className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold tracking-wider ${VERDICT_STYLES[worstVerdict]}`}
+          >
+            {worstVerdict}
+          </span>
+          <span className={allPassed ? 'text-emerald-400' : 'text-rose-400'}>
             {passed}/{testCaseResults.length} Passed
           </span>
         </span>
       );
     }
     if (!result) return null;
+    const singleVerdict = getExecutionVerdict(result.status);
     switch (result.status) {
       case 'succeeded':
         return (
@@ -304,21 +325,33 @@ export const OutputPanel = memo(function OutputPanel({
       case 'compile_error':
         return (
           <span className="flex items-center gap-1.5 text-xs font-medium text-rose-400">
-            <AlertCircle className="w-3.5 h-3.5" />
+            {singleVerdict && (
+              <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${VERDICT_STYLES[singleVerdict]}`}>
+                {singleVerdict}
+              </span>
+            )}
             <span>Compilation Failed</span>
           </span>
         );
       case 'runtime_error':
         return (
           <span className="flex items-center gap-1.5 text-xs font-medium text-rose-400">
-            <AlertCircle className="w-3.5 h-3.5" />
+            {singleVerdict && (
+              <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${VERDICT_STYLES[singleVerdict]}`}>
+                {singleVerdict}
+              </span>
+            )}
             <span>Runtime Error</span>
           </span>
         );
       case 'timed_out':
         return (
           <span className="flex items-center gap-1.5 text-xs font-medium text-amber-400">
-            <Clock className="w-3.5 h-3.5" />
+            {singleVerdict && (
+              <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${VERDICT_STYLES[singleVerdict]}`}>
+                {singleVerdict}
+              </span>
+            )}
             <span>Timed Out</span>
           </span>
         );
@@ -341,6 +374,16 @@ export const OutputPanel = memo(function OutputPanel({
   const selectedCaseMeta = selectedCaseResult
     ? testCases.find((tc) => tc.id === selectedCaseResult.caseId)
     : null;
+  const selectedCaseVerdict = selectedCaseResult ? getTestCaseVerdict(selectedCaseResult) : null;
+  const selectedCaseDiff = useMemo(() => {
+    if (!selectedCaseResult) return null;
+    return buildOutputDiff(selectedCaseMeta?.expectedOutput ?? '', selectedCaseResult.stdout ?? '');
+  }, [selectedCaseMeta?.expectedOutput, selectedCaseResult]);
+  const effectiveCaseViewMode: 'diff' | 'raw' =
+    caseViewMode ??
+    (selectedCaseResult && !selectedCaseResult.passed && (selectedCaseMeta?.expectedOutput ?? '').length > 0
+      ? 'diff'
+      : 'raw');
 
   return (
     <div className="flex flex-col h-full rounded-lg border border-[var(--cf-border)] bg-[var(--cf-bg-panel)] overflow-hidden">
@@ -853,32 +896,83 @@ export const OutputPanel = memo(function OutputPanel({
                 </div>
               ) : (
                 <>
-                  <div className="flex flex-wrap gap-1.5">
-                    {testCaseResults.map((res, idx) => {
-                      const meta = testCases.find((tc) => tc.id === res.caseId);
-                      const isSel = res.caseId === selectedCaseResult.caseId;
-                      return (
-                        <button
-                          key={res.caseId}
-                          type="button"
-                          onClick={() => setSelectedCaseId(res.caseId)}
-                          className={`flex items-center gap-1.5 px-2.5 py-1 rounded border font-mono text-xs transition-colors ${
-                            isSel
-                              ? 'border-sky-500/70 bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)] font-semibold'
-                              : 'border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
-                          }`}
-                        >
-                          {res.passed ? (
-                            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
-                          ) : (
-                            <XCircle className="w-3 h-3 text-rose-400 shrink-0" />
-                          )}
-                          <span>{meta?.name ?? `Case ${idx + 1}`}</span>
-                          <span className="text-[10px] opacity-75">{res.durationMs}ms</span>
-                        </button>
-                      );
-                    })}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {testCaseResults.map((res, idx) => {
+                        const meta = testCases.find((tc) => tc.id === res.caseId);
+                        const isSel = res.caseId === selectedCaseResult.caseId;
+                        const verdict = getTestCaseVerdict(res);
+                        return (
+                          <button
+                            key={res.caseId}
+                            type="button"
+                            onClick={() => {
+                              setSelectedCaseId(res.caseId);
+                              setCaseViewMode(null);
+                            }}
+                            className={`flex items-center gap-1.5 px-2 py-1 rounded border font-mono text-xs transition-colors ${
+                              isSel
+                                ? 'border-sky-500/70 bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)] font-semibold'
+                                : 'border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                            }`}
+                          >
+                            <span
+                              className={`px-1 py-0 rounded border text-[9px] font-bold leading-4 tracking-wide ${VERDICT_STYLES[verdict]}`}
+                            >
+                              {verdict}
+                            </span>
+                            <span>{meta?.name ?? `Case ${idx + 1}`}</span>
+                            <span className="text-[10px] opacity-75">{res.durationMs}ms</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] p-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setCaseViewMode('diff')}
+                        className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                          effectiveCaseViewMode === 'diff'
+                            ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
+                            : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                        }`}
+                      >
+                        Diff
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCaseViewMode('raw')}
+                        className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                          effectiveCaseViewMode === 'raw'
+                            ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
+                            : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                        }`}
+                      >
+                        Raw
+                      </button>
+                    </div>
                   </div>
+
+                  {selectedCaseDiff && (selectedCaseDiff.mismatchCount > 0 || selectedCaseDiff.hasTrailingWhitespaceOnlyDiff) && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                      {selectedCaseVerdict && (
+                        <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${VERDICT_STYLES[selectedCaseVerdict]}`}>
+                          {selectedCaseVerdict}
+                        </span>
+                      )}
+                      {selectedCaseDiff.mismatchCount > 0 ? (
+                        <span className="text-rose-400">
+                          First difference at line {selectedCaseDiff.firstDiffLine} · {selectedCaseDiff.mismatchCount} mismatching{' '}
+                          {selectedCaseDiff.mismatchCount === 1 ? 'line' : 'lines'}
+                        </span>
+                      ) : (
+                        <span className="text-amber-400">
+                          Trailing whitespace difference only
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {selectedCaseResult.compileOutput && (
                     <pre className="p-2.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400 font-mono whitespace-pre-wrap break-words">
@@ -892,32 +986,104 @@ export const OutputPanel = memo(function OutputPanel({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 font-mono">
-                    <div className="space-y-1">
-                      <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-[var(--cf-text-muted)]">
-                        Expected Output
+                  {effectiveCaseViewMode === 'diff' && selectedCaseDiff ? (
+                    <div className="rounded border border-[var(--cf-border)] overflow-hidden font-mono text-[11px]">
+                      <div className="grid grid-cols-2 border-b border-[var(--cf-border)] bg-[var(--cf-bg-elevated)]/70 text-[10px] font-sans font-semibold uppercase tracking-wide text-[var(--cf-text-muted)]">
+                        <div className="px-2.5 py-1 border-r border-[var(--cf-border)]">Expected</div>
+                        <div className="px-2.5 py-1">Actual</div>
                       </div>
-                      <pre
-                        className={`p-2.5 rounded border min-h-[4rem] max-h-56 overflow-auto ${wrapClass} border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-primary)]`}
-                      >
-                        {selectedCaseMeta?.expectedOutput || '(empty expected output)'}
-                      </pre>
-                    </div>
-                    <div className="space-y-1">
-                      <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-[var(--cf-text-muted)]">
-                        Actual Output
+                      <div className="max-h-64 overflow-auto divide-y divide-[var(--cf-border)]/40 bg-[var(--cf-bg-app)]">
+                        {selectedCaseDiff.rows.length === 0 ? (
+                          <div className="px-3 py-2 text-[var(--cf-text-muted)] italic">
+                            Both expected and actual output are empty.
+                          </div>
+                        ) : (
+                          selectedCaseDiff.rows.map((row) => {
+                            const showWs = row.status === 'whitespace';
+                            const fmtCell = (val: string | null) => {
+                              if (val === null) return '';
+                              return showWs ? val.replace(/[ \t]+$/, (ws) => ws.replace(/ /g, '·').replace(/\t/g, '→')) : val;
+                            };
+                            const leftBg =
+                              row.status === 'changed' || row.status === 'missing'
+                                ? 'bg-emerald-500/10 text-emerald-300'
+                                : row.status === 'whitespace'
+                                  ? 'bg-amber-500/10 text-amber-200'
+                                  : row.status === 'extra'
+                                    ? 'bg-[var(--cf-bg-panel)]/50 text-[var(--cf-text-muted)]'
+                                    : 'text-[var(--cf-text-primary)]';
+                            const rightBg =
+                              row.status === 'changed' || row.status === 'extra'
+                                ? 'bg-rose-500/12 text-rose-300'
+                                : row.status === 'whitespace'
+                                  ? 'bg-amber-500/10 text-amber-200'
+                                  : row.status === 'missing'
+                                    ? 'bg-[var(--cf-bg-panel)]/50 text-[var(--cf-text-muted)]'
+                                    : 'text-[var(--cf-text-primary)]';
+                            return (
+                              <div key={row.lineNumber} className="grid grid-cols-2 min-w-0">
+                                <div className={`flex min-w-0 border-r border-[var(--cf-border)] ${leftBg}`}>
+                                  <span className="w-7 shrink-0 px-1.5 py-0.5 text-right text-[10px] select-none text-[var(--cf-text-muted)]/70 border-r border-[var(--cf-border)]/40 tabular-nums">
+                                    {row.expectedLineNo ?? ''}
+                                  </span>
+                                  <span className={`px-2 py-0.5 min-w-0 flex-1 ${wrapOutput ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}`}>
+                                    {row.expected === null ? (
+                                      <span className="opacity-40 italic">—</span>
+                                    ) : row.expected === '' ? (
+                                      <span className="opacity-40 italic">(empty line)</span>
+                                    ) : (
+                                      fmtCell(row.expected)
+                                    )}
+                                  </span>
+                                </div>
+                                <div className={`flex min-w-0 ${rightBg}`}>
+                                  <span className="w-7 shrink-0 px-1.5 py-0.5 text-right text-[10px] select-none text-[var(--cf-text-muted)]/70 border-r border-[var(--cf-border)]/40 tabular-nums">
+                                    {row.actualLineNo ?? ''}
+                                  </span>
+                                  <span className={`px-2 py-0.5 min-w-0 flex-1 ${wrapOutput ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}`}>
+                                    {row.actual === null ? (
+                                      <span className="opacity-40 italic">—</span>
+                                    ) : row.actual === '' ? (
+                                      <span className="opacity-40 italic">(empty line)</span>
+                                    ) : (
+                                      fmtCell(row.actual)
+                                    )}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
                       </div>
-                      <pre
-                        className={`p-2.5 rounded border min-h-[4rem] max-h-56 overflow-auto ${wrapClass} ${
-                          selectedCaseResult.passed
-                            ? 'border-emerald-500/40 bg-emerald-500/5 text-[var(--cf-text-primary)]'
-                            : 'border-rose-500/40 bg-rose-500/5 text-rose-300'
-                        }`}
-                      >
-                        {selectedCaseResult.stdout || '(no stdout)'}
-                      </pre>
                     </div>
-                  </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 font-mono">
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-[var(--cf-text-muted)]">
+                          Expected Output
+                        </div>
+                        <pre
+                          className={`p-2.5 rounded border min-h-[4rem] max-h-56 overflow-auto ${wrapClass} border-[var(--cf-border)] bg-[var(--cf-bg-panel)] text-[var(--cf-text-primary)]`}
+                        >
+                          {selectedCaseMeta?.expectedOutput || '(empty expected output)'}
+                        </pre>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-[var(--cf-text-muted)]">
+                          Actual Output
+                        </div>
+                        <pre
+                          className={`p-2.5 rounded border min-h-[4rem] max-h-56 overflow-auto ${wrapClass} ${
+                            selectedCaseResult.passed
+                              ? 'border-emerald-500/40 bg-emerald-500/5 text-[var(--cf-text-primary)]'
+                              : 'border-rose-500/40 bg-rose-500/5 text-rose-300'
+                          }`}
+                        >
+                          {selectedCaseResult.stdout || '(no stdout)'}
+                        </pre>
+                      </div>
+                    </div>
+                  )}
 
                   {selectedCaseResult.stderr && (
                     <div className="space-y-1 font-mono">

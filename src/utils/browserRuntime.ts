@@ -698,10 +698,11 @@ function formatJscppValueSafely(
   }
 
   if (val.v === null || val.v === undefined) return 'nullptr';
+  if (typeof val.v === 'bigint') return val.v.toString();
   if (typeof val.v === 'number' && Number.isNaN(val.v)) return 'uninitialized';
   if (typeof val.v === 'object') {
     try {
-      return JSON.stringify(val.v);
+      return JSON.stringify(val.v, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
     } catch {
       return '<value>';
     }

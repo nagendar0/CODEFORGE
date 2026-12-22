@@ -2105,28 +2105,45 @@ export function normalizeStructuredBindings(tokens: CppToken[], specs: Map<strin
   return out;
 }
 
+const MAX_SAFE_INT_BIG = 9007199254740991n;
+const I64_MAX_BIG = 9223372036854775807n;
+
 export function normalizeLongLongLiterals(tokens: CppToken[]): CppToken[] {
   const out: CppToken[] = [];
   for (const t of tokens) {
     if (t.kind === 'num') {
-      const m = t.text.match(/^([0-9]+|0[xX][0-9a-fA-F]+|0[bB][01]+)(ull|ULL|ll|LL)$/);
+      const cleaned = t.text.replace(/'/g, '');
+      const m = cleaned.match(/^(0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)(ull|ULL|ll|LL|ul|UL|u|U|l|L)?$/);
       if (m) {
         const digits = m[1];
-        const suffix = m[2].toLowerCase();
-        const isUnsigned = suffix === 'ull';
-        out.push({ kind: 'punct', text: '(' });
-        out.push({ kind: 'punct', text: '(' });
-        if (isUnsigned) {
-          out.push({ kind: 'ident', text: 'unsigned' });
-          out.push({ kind: 'ws', text: ' ' });
+        const suffix = (m[2] ?? '').toLowerCase();
+        let bi: bigint | null = null;
+        try {
+          if (/^0[xX]/.test(digits) || /^0[bB]/.test(digits)) {
+            bi = BigInt(digits);
+          } else if (/^0[0-7]+$/.test(digits)) {
+            bi = BigInt(`0o${digits.slice(1)}`);
+          } else {
+            bi = BigInt(digits);
+          }
+        } catch {
+          bi = null;
         }
-        out.push({ kind: 'ident', text: 'long' });
-        out.push({ kind: 'ws', text: ' ' });
-        out.push({ kind: 'ident', text: 'long' });
-        out.push({ kind: 'punct', text: ')' });
-        out.push({ kind: 'num', text: digits });
-        out.push({ kind: 'punct', text: ')' });
-        continue;
+        const isLL = suffix === 'll' || suffix === 'ull';
+        const beyondSafe = bi !== null && (bi > MAX_SAFE_INT_BIG || bi < -MAX_SAFE_INT_BIG);
+        if (isLL || beyondSafe) {
+          const isUnsigned =
+            suffix === 'ull' ||
+            suffix === 'ul' ||
+            suffix === 'u' ||
+            (bi !== null && bi > I64_MAX_BIG && suffix !== 'll');
+          const helper = isUnsigned ? '__cf_u64' : '__cf_i64';
+          out.push({ kind: 'ident', text: helper });
+          out.push({ kind: 'punct', text: '(' });
+          out.push({ kind: 'str', text: `"${digits}"` });
+          out.push({ kind: 'punct', text: ')' });
+          continue;
+        }
       }
     }
     out.push(t);

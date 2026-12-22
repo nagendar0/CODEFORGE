@@ -19,7 +19,6 @@ import {
   type JscppType,
   type JscppVal,
   patch64BitLongLongRuntime,
-  patchCoreNumericRuntime,
   registerAddressOfOperator,
   registerBitsetSpec,
   registerExtensionGlobals,
@@ -28,6 +27,16 @@ import {
   registerTupleSpec,
   registerUserStructSpec,
 } from './cppExtRuntime';
+import {
+  I64_MAX,
+  I64_MIN,
+  U64_MAX,
+  is64BitType,
+  is64BitUnsignedName,
+  parseBigIntPrefix,
+  toBigIntExact,
+  wrap64,
+} from './cppInt64';
 
 export type StlTypeSpec = CppExtTypeSpec;
 
@@ -95,6 +104,7 @@ export const CPP_STDLIB_EXTRA_GLOBAL_KEYS = [
   'UINT_MAX',
   'LLONG_MAX',
   'LLONG_MIN',
+  'ULLONG_MAX',
   'DBL_MAX',
   'DBL_MIN',
   'EOF',
@@ -830,18 +840,29 @@ function resolveTemplatesInTokens(tokens: Token[], specs: Map<string, StlTypeSpe
             const innerText = tokens
               .slice(ltIdx + 1, match.endIdx)
               .map((x) => x.text)
-              .join(' ');
+              .join(' ')
+              .replace(/\s+/g, ' ')
+              .trim();
             const isLL = innerText.includes('long long');
+            const isUnsigned = innerText.includes('unsigned');
             const isMax = tokens[fnIdx].text === 'max';
             const macroName = isLL
-              ? isMax
-                ? 'LLONG_MAX'
-                : 'LLONG_MIN'
-              : isMax
-                ? 'INT_MAX'
-                : 'INT_MIN';
+              ? isUnsigned
+                ? isMax
+                  ? 'ULLONG_MAX'
+                  : '0'
+                : isMax
+                  ? 'LLONG_MAX'
+                  : 'LLONG_MIN'
+              : isUnsigned
+                ? isMax
+                  ? 'UINT_MAX'
+                  : '0'
+                : isMax
+                  ? 'INT_MAX'
+                  : 'INT_MIN';
             const nl = preserveNewlines(tokens, i, closeP);
-            out.push({ kind: 'ident', text: macroName });
+            out.push({ kind: macroName === '0' ? 'num' : 'ident', text: macroName });
             if (nl) out.push({ kind: 'ws', text: nl });
             i = closeP + 1;
             continue;
@@ -2155,6 +2176,16 @@ function compareJscppValues(rt: JscppRt, a: JscppVal, b: JscppVal): number {
     }
     return 0;
   }
+  if (typeof a.v === 'bigint' || typeof b.v === 'bigint') {
+    if (rt.isFloatType?.(a.t) || rt.isFloatType?.(b.t)) {
+      const na = Number(a.v);
+      const nb = Number(b.v);
+      return na < nb ? -1 : na > nb ? 1 : 0;
+    }
+    const ba = toBigIntExact(a.v);
+    const bb = toBigIntExact(b.v);
+    return ba < bb ? -1 : ba > bb ? 1 : 0;
+  }
   if (rt.isNumericType(a) && rt.isNumericType(b)) {
     const na = Number(a.v);
     const nb = Number(b.v);
@@ -2182,6 +2213,9 @@ function keyFingerprint(rt: JscppRt, val: JscppVal): string {
     return `struct:(${Object.entries(m)
       .map(([k, mv]) => `${k}=${keyFingerprint(rt, mv)}`)
       .join('|')})`;
+  }
+  if (typeof val.v === 'bigint') {
+    return `i64:${val.v.toString()}`;
   }
   if (rt.isNumericType(val)) {
     return `num:${Number(val.v)}`;
@@ -2903,6 +2937,17 @@ function registerStringClass(rt: JscppRt, iterType: JscppType): JscppType {
             const m = /^[-+]?\d+/.exec(b);
             if (!m) {
               cinState.failbit = true;
+              return _cin;
+            }
+            if (is64BitType(t.t)) {
+              try {
+                t.v = wrap64(t.t, parseBigIntPrefix(m[0], 10));
+              } catch {
+                cinState.failbit = true;
+                return _cin;
+              }
+              cinState.failbit = false;
+              cinState.buf = b.slice(m[0].length);
               return _cin;
             }
             cinState.failbit = false;
@@ -4128,7 +4173,7 @@ function runJscppComparator(rt: JscppRt, comp: JscppVal, a: JscppVal, b: JscppVa
 
 function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: JscppType): void {
   const gVars = rt.scope[0].variables;
-  const defGlobalConst = (name: string, type: JscppType, val: number) => {
+  const defGlobalConst = (name: string, type: JscppType, val: number | bigint) => {
     if (!(name in gVars)) {
       rt.defVar(name, type, rt.val(type, val));
     }
@@ -4136,8 +4181,9 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
   defGlobalConst('INT_MAX', rt.intTypeLiteral, 2147483647);
   defGlobalConst('INT_MIN', rt.intTypeLiteral, -2147483648);
   defGlobalConst('UINT_MAX', rt.unsignedintTypeLiteral, 4294967295);
-  defGlobalConst('LLONG_MAX', rt.primitiveType('long long'), 9223372036854775807);
-  defGlobalConst('LLONG_MIN', rt.primitiveType('long long'), -9223372036854775808);
+  defGlobalConst('LLONG_MAX', rt.primitiveType('long long'), I64_MAX);
+  defGlobalConst('LLONG_MIN', rt.primitiveType('long long'), I64_MIN);
+  defGlobalConst('ULLONG_MAX', rt.primitiveType('unsigned long long'), U64_MAX);
   defGlobalConst('EOF', rt.intTypeLiteral, -1);
 
   const compMarkerType = rt.newClass('__cf_comp_marker', []);
@@ -4620,6 +4666,13 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
           kind === 'c_array'
             ? (container.v as { target: JscppVal[] }).target
             : (container.v as { __items: JscppVal[] }).__items;
+        if (is64BitType(initVal.t)) {
+          let acc = toBigIntExact(initVal.v);
+          for (let k = start; k < end; k++) {
+            acc = wrap64(initVal.t, acc + toBigIntExact(arr[k].v));
+          }
+          return rt.val(initVal.t, acc);
+        }
         let acc = Number(initVal.v);
         for (let k = start; k < end; k++) {
           acc += Number(arr[k].v);
@@ -4634,6 +4687,22 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
   }
 
   const gcdImpl = (_rt: JscppRt, _this: unknown, a: JscppVal, b: JscppVal) => {
+    if (is64BitType(a.t) || is64BitType(b.t)) {
+      let x = toBigIntExact(a.v);
+      let y = toBigIntExact(b.v);
+      if (x < 0n) x = -x;
+      if (y < 0n) y = -y;
+      while (y !== 0n) {
+        const t = x % y;
+        x = y;
+        y = t;
+      }
+      const resType =
+        is64BitUnsignedName(a.t.name) || is64BitUnsignedName(b.t.name)
+          ? rt.primitiveType('unsigned long long')
+          : rt.primitiveType('long long');
+      return rt.val(resType, x);
+    }
     let x = Math.abs(Math.trunc(Number(a.v)));
     let y = Math.abs(Math.trunc(Number(b.v)));
     while (y !== 0) {
@@ -4648,6 +4717,25 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
   if (!('lcm' in gVars)) {
     rt.regFunc(
       (_rt: JscppRt, _this: unknown, a: JscppVal, b: JscppVal) => {
+        if (is64BitType(a.t) || is64BitType(b.t)) {
+          let x = toBigIntExact(a.v);
+          let y = toBigIntExact(b.v);
+          if (x < 0n) x = -x;
+          if (y < 0n) y = -y;
+          const resType =
+            is64BitUnsignedName(a.t.name) || is64BitUnsignedName(b.t.name)
+              ? rt.primitiveType('unsigned long long')
+              : rt.primitiveType('long long');
+          if (x === 0n || y === 0n) return rt.val(resType, 0n);
+          const ax = x;
+          const ay = y;
+          while (y !== 0n) {
+            const t = x % y;
+            x = y;
+            y = t;
+          }
+          return rt.val(resType, (ax / x) * ay);
+        }
         let x = Math.abs(Math.trunc(Number(a.v)));
         let y = Math.abs(Math.trunc(Number(b.v)));
         if (x === 0 || y === 0) return rt.val(a.t, 0);
@@ -4683,8 +4771,16 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
   }
 
   const makeStoi = (t: JscppType, isFloat: boolean) =>
-    (_rt: JscppRt, _this: unknown, s: JscppVal) => {
+    (_rt: JscppRt, _this: unknown, s: JscppVal, _pos?: JscppVal, baseVal?: JscppVal) => {
       const str = extractJsString(rt, s).trim();
+      if (!isFloat && is64BitType(t)) {
+        const base = baseVal !== undefined ? Number(baseVal.v) || 10 : 10;
+        try {
+          return rt.val(t, parseBigIntPrefix(str, base));
+        } catch {
+          rt.raiseException(`invalid_argument: stoll("${str}")`);
+        }
+      }
       const parsed = isFloat ? Number.parseFloat(str) : Number.parseInt(str, 10);
       if (Number.isNaN(parsed)) rt.raiseException(`invalid_argument: stoi("${str}")`);
       return rt.val(t, parsed);
@@ -4692,6 +4788,7 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
   if (!('stoi' in gVars)) rt.regFunc(makeStoi(rt.intTypeLiteral, false), 'global', 'stoi', ['?'], rt.intTypeLiteral);
   if (!('stol' in gVars)) rt.regFunc(makeStoi(rt.longTypeLiteral, false), 'global', 'stol', ['?'], rt.longTypeLiteral);
   if (!('stoll' in gVars)) rt.regFunc(makeStoi(rt.primitiveType('long long'), false), 'global', 'stoll', ['?'], rt.primitiveType('long long'));
+  if (!('stoull' in gVars)) rt.regFunc(makeStoi(rt.primitiveType('unsigned long long'), false), 'global', 'stoull', ['?'], rt.primitiveType('unsigned long long'));
   if (!('stod' in gVars)) rt.regFunc(makeStoi(rt.doubleTypeLiteral, true), 'global', 'stod', ['?'], rt.doubleTypeLiteral);
   if (!('stof' in gVars)) rt.regFunc(makeStoi(rt.floatTypeLiteral, true), 'global', 'stof', ['?'], rt.floatTypeLiteral);
 }
@@ -4820,6 +4917,10 @@ function loadCppStlRuntime(
       value &&
       rt.isNumericType(value)
     ) {
+      if (is64BitType(type)) {
+        const bi = toBigIntExact(rt.isFloatType?.(value.t) ? Math.trunc(Number(value.v)) : value.v);
+        return rt.val(type, wrap64(type, bi));
+      }
       const num = typeof value.v === 'boolean' ? (value.v ? 1 : 0) : Number(value.v);
       if (num < 0) {
         const bits =
@@ -4827,9 +4928,7 @@ function loadCppStlRuntime(
             ? 8
             : type.name === 'unsigned short' || type.name === 'unsigned short int'
               ? 16
-              : type.name.includes('long long')
-                ? 64
-                : 32;
+              : 32;
         const wrapped = Number(BigInt.asUintN(bits, BigInt(Math.trunc(num))));
         return rt.val(type, wrapped);
       }
@@ -5024,22 +5123,36 @@ export function installCppStlIncludes(
         } else if (conv === 'c') {
           out = String.fromCharCode(Number(val.v) & 0xff);
         } else if (conv === 'd' || conv === 'i') {
-          const n = Math.trunc(Number(val.v));
-          const neg = n < 0;
-          let digits = String(Math.abs(n));
-          if (prec !== undefined) digits = digits.padStart(prec, '0');
-          const prefix = neg ? '-' : signPlus ? '+' : signSpace ? ' ' : '';
-          if (width > prefix.length + digits.length && zeroPad && prec === undefined) {
-            out = prefix + digits.padStart(width - prefix.length, '0');
+          if (typeof val.v === 'bigint' || spec.includes('ll')) {
+            const bi = BigInt.asIntN(64, toBigIntExact(val.v));
+            const neg = bi < 0n;
+            const absBi = neg ? -bi : bi;
+            let digits = absBi.toString(10);
+            if (prec !== undefined) digits = digits.padStart(prec, '0');
+            const prefix = neg ? '-' : signPlus ? '+' : signSpace ? ' ' : '';
+            if (width > prefix.length + digits.length && zeroPad && prec === undefined) {
+              out = prefix + digits.padStart(width - prefix.length, '0');
+            } else {
+              out = prefix + digits;
+            }
           } else {
-            out = prefix + digits;
+            const n = Math.trunc(Number(val.v));
+            const neg = n < 0;
+            let digits = String(Math.abs(n));
+            if (prec !== undefined) digits = digits.padStart(prec, '0');
+            const prefix = neg ? '-' : signPlus ? '+' : signSpace ? ' ' : '';
+            if (width > prefix.length + digits.length && zeroPad && prec === undefined) {
+              out = prefix + digits.padStart(width - prefix.length, '0');
+            } else {
+              out = prefix + digits;
+            }
           }
         } else if (conv === 'u' || conv === 'x' || conv === 'X' || conv === 'o') {
-          const raw = Math.trunc(Number(val.v));
+          const bi = toBigIntExact(val.v);
           const u =
-            spec.includes('ll')
-              ? BigInt.asUintN(64, BigInt(raw))
-              : BigInt.asUintN(32, BigInt(raw));
+            spec.includes('ll') || typeof val.v === 'bigint'
+              ? BigInt.asUintN(64, bi)
+              : BigInt.asUintN(32, bi);
           const base = conv === 'u' ? 10 : conv === 'o' ? 8 : 16;
           let digits = u.toString(base);
           if (conv === 'X') digits = digits.toUpperCase();
@@ -5267,9 +5380,17 @@ export function installCppStlIncludes(
                     : conv === 'i' && /^[-+]?0[0-7]/.test(rawStr)
                       ? 8
                       : 10;
-            const num = Number.parseInt(rawStr, base);
             const ptr = target.v as { target: JscppVal };
-            ptr.target.v = rt.val(ptr.target.t, num).v;
+            if (is64BitType(ptr.target.t)) {
+              try {
+                ptr.target.v = wrap64(ptr.target.t, parseBigIntPrefix(rawStr, base));
+              } catch {
+                break;
+              }
+            } else {
+              const num = Number.parseInt(rawStr, base);
+              ptr.target.v = rt.val(ptr.target.t, num).v;
+            }
           }
           count++;
         }
@@ -5390,7 +5511,7 @@ export function installCppStlIncludes(
           if (gHandlers) delete gHandlers['labs'];
         }
         origMod.load(rtRaw);
-        patchCoreNumericRuntime(rt);
+        patch64BitLongLongRuntime(rt);
         const hasGlobal = (name: string) => name in gVars || Boolean(gHandlers && name in gHandlers);
         if (isMath) {
           if (!hasGlobal('round')) {

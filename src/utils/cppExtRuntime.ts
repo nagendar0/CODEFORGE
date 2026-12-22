@@ -1,4 +1,12 @@
 import type { CppExtTypeSpec } from './cppLanguageExtensions';
+import {
+  installExactInt64Runtime,
+  is64BitType,
+  parseBigIntLiteral,
+  parseBigIntPrefix,
+  toBigIntExact,
+  wrap64,
+} from './cppInt64';
 
 export interface JscppType {
   type: string;
@@ -210,61 +218,7 @@ export function patchCoreNumericRuntime(rt: JscppRt): void {
 
 export function patch64BitLongLongRuntime(rt: JscppRt): void {
   patchCoreNumericRuntime(rt);
-
-  const origVal = rt.val;
-  rt.val = function patchedVal(t: JscppType, v: unknown, left?: boolean, isInit?: boolean) {
-    if (
-      t === rt.unsignedintTypeLiteral &&
-      typeof v === 'number' &&
-      (v > 0xffffffff || v < -0x80000000)
-    ) {
-      const targetType =
-        v > 0x7fffffffffffffff
-          ? rt.primitiveType('unsigned long long')
-          : rt.primitiveType('long long');
-      return origVal.call(this, targetType, v, left, isInit);
-    }
-    return origVal.call(this, t, v, left, isInit);
-  };
-
-  // Patch 64-bit bitwise shifts `<<` and `>>` on `long long` & `unsigned long long`
-  const llNames = [
-    'long long',
-    'long long int',
-    'signed long long',
-    'signed long long int',
-    'unsigned long long',
-    'unsigned long long int',
-  ];
-  for (const name of llNames) {
-    const sig = rt.getTypeSignature(rt.primitiveType(name));
-    const entry = rt.types[sig];
-    if (!entry) continue;
-    const isUnsigned = name.startsWith('unsigned');
-    entry.handlers['o(<<)'] = {
-      default(_rt: JscppRt, l: JscppVal, r: JscppVal) {
-        const shift = Math.trunc(Number(r.v));
-        if (shift < 0 || shift >= 64) return rt.val(l.t, 0);
-        const lv = BigInt(Math.trunc(Number(l.v)));
-        const rv = BigInt(shift);
-        const res = isUnsigned ? BigInt.asUintN(64, lv << rv) : BigInt.asIntN(64, lv << rv);
-        return rt.val(l.t, Number(res));
-      },
-    };
-    entry.handlers['o(>>)'] = {
-      default(_rt: JscppRt, l: JscppVal, r: JscppVal) {
-        const shift = Math.trunc(Number(r.v));
-        if (shift < 0 || shift >= 64) {
-          return rt.val(l.t, !isUnsigned && Number(l.v) < 0 ? -1 : 0);
-        }
-        const rawLv = BigInt(Math.trunc(Number(l.v)));
-        const lv = isUnsigned ? BigInt.asUintN(64, rawLv) : rawLv;
-        const rv = BigInt(shift);
-        const res = lv >> rv;
-        return rt.val(l.t, Number(res));
-      },
-    };
-  }
+  installExactInt64Runtime(rt);
 }
 
 export function registerAddressOfOperator(
@@ -414,6 +368,18 @@ export function registerStringstreamClass(
       if (!m) {
         state.__buf = trimmed;
         state.__fail = true;
+        return self;
+      }
+      if (is64BitType(target.t)) {
+        try {
+          target.v = wrap64(target.t, parseBigIntPrefix(m[0], 10));
+        } catch {
+          state.__buf = trimmed;
+          state.__fail = true;
+          return self;
+        }
+        state.__buf = trimmed.slice(m[0].length);
+        state.__fail = false;
         return self;
       }
       const parsed = rt.isIntegerType(target.t)
@@ -782,13 +748,14 @@ export function registerBitsetSpec(
   );
   const toValFn = (isLL: boolean) => (_rt: JscppRt, self: JscppVal) => {
     const bits = (self.v as { __bits: number[] }).__bits;
+    const maxBits = isLL ? 64 : 32;
     let res = 0n;
-    for (let i = 0; i < Math.min(bits.length, 53); i++) {
+    for (let i = 0; i < Math.min(bits.length, maxBits); i++) {
       if (bits[i]) res |= 1n << BigInt(i);
     }
     return rt.val(
       isLL ? rt.primitiveType('unsigned long long') : rt.unsignedintTypeLiteral,
-      Number(res),
+      isLL ? res : Number(res),
     );
   };
   rt.regFunc(toValFn(false), bsType, 'to_ulong', [], rt.unsignedintTypeLiteral);
@@ -969,6 +936,13 @@ export function registerUserStructSpec(
             ? dt[0].text
             : null;
       if (rawNumText !== null) {
+        if (is64BitType(fType)) {
+          try {
+            return rt.val(fType, parseBigIntLiteral(rawNumText.replace(/(?:ull|ll|ul|u|l)$/i, '')), true);
+          } catch {
+            // fall through to float parse
+          }
+        }
         const n = Number(rawNumText);
         if (!Number.isNaN(n)) return rt.val(fType, n, true);
       }
@@ -1208,8 +1182,11 @@ export function registerExtensionGlobals(rt: JscppRt, h: CppStlRuntimeHelpers): 
   }
   if (!hasGlobal('llabs')) {
     rt.regFunc(
-      (_rt: JscppRt, _this: unknown, x: JscppVal) =>
-        rt.val(rt.primitiveType('long long'), Math.abs(Number(x.v))),
+      (_rt: JscppRt, _this: unknown, x: JscppVal) => {
+        const v = toBigIntExact(x.v);
+        const t = rt.primitiveType('long long');
+        return rt.val(t, v < 0n ? -v : v);
+      },
       'global',
       'llabs',
       [rt.primitiveType('long long')],
