@@ -176,7 +176,13 @@ export function installExactInt64Runtime(rt: JscppRt): void {
       return !overflow;
     }
     if (typeof value === 'bigint') {
+      if (rtAny.isUnsignedType?.(type) && errorMsg && rtAny.config?.unsigned_overflow !== 'error') {
+        return true;
+      }
       return origInrange(type, Number(value), errorMsg);
+    }
+    if (rtAny.isUnsignedType?.(type) && errorMsg && rtAny.config?.unsigned_overflow !== 'error') {
+      return true;
     }
     return origInrange(type, value, errorMsg);
   };

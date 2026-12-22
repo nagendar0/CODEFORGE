@@ -59,6 +59,7 @@ interface CodeEditorPaneProps {
   onCloseTab: (tabId: string) => void;
   onRenameTab?: (tabId: string, title: string) => void;
   onDuplicateTab?: (tabId: string) => void;
+  onReorderTabs?: (fromTabId: string, toTabId: string) => void;
   onChange: (value: string) => void;
   onSave: () => void;
   onReset: () => void;
@@ -106,6 +107,7 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   onCloseTab,
   onRenameTab,
   onDuplicateTab,
+  onReorderTabs,
   onChange,
   onSave,
   onReset,
@@ -135,6 +137,8 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   const [editorMountedTick, setEditorMountedTick] = useState(0);
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTabTitle, setEditingTabTitle] = useState('');
+  const [dragTabId, setDragTabId] = useState<string | null>(null);
+  const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
   const [vimStatus, setVimStatus] = useState<VimStatusState>({
     mode: 'NORMAL',
     commandBuffer: '',
@@ -488,13 +492,56 @@ export const CodeEditorPane = memo(function CodeEditorPane({
                     ref={isActive ? activeTabElementRef : undefined}
                     role="tab"
                     aria-selected={isActive}
+                    draggable={Boolean(onReorderTabs && !isEditing)}
+                    onDragStart={(e) => {
+                      if (!onReorderTabs || isEditing) return;
+                      setDragTabId(tab.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', tab.id);
+                    }}
+                    onDragOver={(e) => {
+                      if (!onReorderTabs || !dragTabId || dragTabId === tab.id) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      setDragOverTabId(tab.id);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverTabId === tab.id) setDragOverTabId(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const fromId = dragTabId || e.dataTransfer.getData('text/plain');
+                      setDragTabId(null);
+                      setDragOverTabId(null);
+                      if (onReorderTabs && fromId && fromId !== tab.id) {
+                        onReorderTabs(fromId, tab.id);
+                      }
+                    }}
+                    onDragEnd={() => {
+                      setDragTabId(null);
+                      setDragOverTabId(null);
+                    }}
+                    onMouseDown={(e) => {
+                      if (e.button === 1 && tabs.length > 1) {
+                        e.preventDefault();
+                      }
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1 && tabs.length > 1) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onCloseTab(tab.id);
+                      }
+                    }}
                     className={`group flex items-center gap-1 px-2 py-1 rounded-md border text-xs transition-colors shrink-0 max-w-[175px] ${
-                      isActive
-                        ? 'border-sky-500/60 bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)] font-medium'
-                        : isScratchpad
-                          ? 'border-dashed border-[var(--cf-border)] bg-[var(--cf-bg-app)]/50 text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]/60'
-                          : 'border-[var(--cf-border)] bg-[var(--cf-bg-app)]/60 text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]/60'
-                    }`}
+                      dragOverTabId === tab.id
+                        ? 'border-sky-400 bg-sky-500/15 ring-1 ring-sky-400/60'
+                        : isActive
+                          ? 'border-sky-500/60 bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)] font-medium'
+                          : isScratchpad
+                            ? 'border-dashed border-[var(--cf-border)] bg-[var(--cf-bg-app)]/50 text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]/60'
+                            : 'border-[var(--cf-border)] bg-[var(--cf-bg-app)]/60 text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]/60'
+                    } ${dragTabId === tab.id ? 'opacity-50' : ''}`}
                   >
                     {isEditing ? (
                       <input
@@ -890,14 +937,14 @@ export const CodeEditorPane = memo(function CodeEditorPane({
               className={`px-1.5 py-0.5 rounded font-bold tracking-wide ${
                 vimStatus.mode === 'INSERT'
                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                  : vimStatus.mode === 'VISUAL'
+                  : vimStatus.mode === 'VISUAL' || vimStatus.mode === 'VISUAL_LINE'
                     ? 'bg-purple-500/20 text-purple-300 border border-purple-500/40'
                     : vimStatus.mode === 'COMMAND'
                       ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                       : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
               }`}
             >
-              -- {vimStatus.mode} --
+              -- {vimStatus.mode === 'VISUAL_LINE' ? 'VISUAL LINE' : vimStatus.mode} --
             </span>
             {vimStatus.commandBuffer && (
               <span className="text-amber-300 font-semibold truncate">
@@ -914,7 +961,7 @@ export const CodeEditorPane = memo(function CodeEditorPane({
             )}
           </div>
           <span className="text-[10px] text-[var(--cf-text-muted)] hidden sm:inline">
-            :w save · :run execute · :&lt;line&gt; jump · /search · Esc normal
+            V line · . repeat · :w save · :run · /search · Esc normal
           </span>
         </div>
       )}

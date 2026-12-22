@@ -1,6 +1,6 @@
 import type * as monacoType from 'monaco-editor';
 
-export type VimMode = 'NORMAL' | 'INSERT' | 'VISUAL' | 'COMMAND';
+export type VimMode = 'NORMAL' | 'INSERT' | 'VISUAL' | 'VISUAL_LINE' | 'COMMAND';
 
 export interface VimStatusState {
   mode: VimMode;
@@ -233,6 +233,32 @@ export function attachMonacoVim(
   let yankLinewise = false;
   let lastSearch = '';
   let visualAnchor: VimPosition | null = null;
+  type RecordedVimEdit =
+    | { kind: 'dd'; count: number }
+    | { kind: 'cc'; count: number }
+    | { kind: 'op_motion'; op: 'd' | 'c'; motion: VimMotionKey; count: number }
+    | { kind: 'x'; count: number }
+    | { kind: 'X'; count: number }
+    | { kind: 'D' }
+    | { kind: 'S' }
+    | { kind: 'J' }
+    | { kind: 'p' }
+    | { kind: 'P' }
+    | { kind: 'indent' }
+    | { kind: 'outdent' };
+  let lastEdit: RecordedVimEdit | null = null;
+
+  const isVisualMode = () => mode === 'VISUAL' || mode === 'VISUAL_LINE';
+
+  const applyVisualLineSelection = (anchorLine: number, cursorLine: number) => {
+    const model = editor.getModel();
+    if (!model) return;
+    const sLine = Math.min(anchorLine, cursorLine);
+    const eLine = Math.max(anchorLine, cursorLine);
+    editor.setSelection(
+      new monacoInstance.Selection(sLine, 1, eLine, model.getLineMaxColumn(eLine)),
+    );
+  };
 
   const syncUi = () => {
     editor.updateOptions({
@@ -252,11 +278,11 @@ export function attachMonacoVim(
     if (nextMode !== 'COMMAND') {
       commandBuffer = '';
     }
-    if (nextMode !== 'NORMAL' && nextMode !== 'VISUAL') {
+    if (nextMode !== 'NORMAL' && nextMode !== 'VISUAL' && nextMode !== 'VISUAL_LINE') {
       pendingOp = '';
       countBuffer = '';
     }
-    if (nextMode !== 'VISUAL') {
+    if (nextMode !== 'VISUAL' && nextMode !== 'VISUAL_LINE') {
       visualAnchor = null;
     }
     syncUi();
@@ -273,7 +299,9 @@ export function attachMonacoVim(
   };
 
   const moveTo = (pos: VimPosition) => {
-    if (mode === 'VISUAL' && visualAnchor) {
+    if (mode === 'VISUAL_LINE' && visualAnchor) {
+      applyVisualLineSelection(visualAnchor.lineNumber, pos.lineNumber);
+    } else if (mode === 'VISUAL' && visualAnchor) {
       editor.setSelection(
         new monacoInstance.Selection(
           visualAnchor.lineNumber,
@@ -411,7 +439,7 @@ export function attachMonacoVim(
         if (pos.column > 1) {
           editor.setPosition({ lineNumber: pos.lineNumber, column: pos.column - 1 });
         }
-      } else if (mode === 'VISUAL') {
+      } else if (isVisualMode()) {
         const pos = getPos();
         editor.setPosition(pos);
       }
@@ -509,6 +537,7 @@ export function attachMonacoVim(
     if (pendingOp === '>' && key === '>') {
       pendingOp = '';
       countBuffer = '';
+      lastEdit = { kind: 'indent' };
       editor.trigger('vim', 'editor.action.indentLines', null);
       syncUi();
       return;
@@ -516,6 +545,7 @@ export function attachMonacoVim(
     if (pendingOp === '<' && key === '<') {
       pendingOp = '';
       countBuffer = '';
+      lastEdit = { kind: 'outdent' };
       editor.trigger('vim', 'editor.action.outdentLines', null);
       syncUi();
       return;
@@ -526,9 +556,15 @@ export function attachMonacoVim(
       pendingOp = '';
       countBuffer = '';
       if (key === op) {
-        if (op === 'd') deleteLines(pos.lineNumber, count, false);
-        else if (op === 'c') deleteLines(pos.lineNumber, count, true);
-        else yankLines(pos.lineNumber, count);
+        if (op === 'd') {
+          lastEdit = { kind: 'dd', count };
+          deleteLines(pos.lineNumber, count, false);
+        } else if (op === 'c') {
+          lastEdit = { kind: 'cc', count };
+          deleteLines(pos.lineNumber, count, true);
+        } else {
+          yankLines(pos.lineNumber, count);
+        }
         syncUi();
         return;
       }
@@ -545,6 +581,7 @@ export function attachMonacoVim(
           yankRegister = model.getValueInRange(range);
           yankLinewise = false;
           if (op === 'd' || op === 'c') {
+            lastEdit = { kind: 'op_motion', op, motion: key as VimMotionKey, count };
             executeRangeEdit(s.lineNumber, s.column, t.lineNumber, endCol, '');
             editor.setPosition(s);
             if (op === 'c') setMode('INSERT');
@@ -557,6 +594,36 @@ export function attachMonacoVim(
       }
       syncUi();
       return;
+    }
+
+    // Visual Line mode actions
+    if (mode === 'VISUAL_LINE') {
+      const sel = editor.getSelection();
+      if ((key === 'd' || key === 'x' || key === 'c' || key === 'y') && sel) {
+        const sLine = sel.startLineNumber;
+        const lineCount = Math.max(1, sel.endLineNumber - sel.startLineNumber + 1);
+        if (key === 'y') {
+          yankLines(sLine, lineCount);
+          editor.setPosition({ lineNumber: sLine, column: 1 });
+          setMode('NORMAL', `${lineCount} line(s) yanked`);
+          return;
+        }
+        lastEdit = { kind: key === 'c' ? 'cc' : 'dd', count: lineCount };
+        deleteLines(sLine, lineCount, key === 'c');
+        if (key !== 'c') setMode('NORMAL');
+        return;
+      }
+      if ((key === '>' || key === '<') && sel) {
+        lastEdit = { kind: key === '>' ? 'indent' : 'outdent' };
+        editor.trigger(
+          'vim',
+          key === '>' ? 'editor.action.indentLines' : 'editor.action.outdentLines',
+          null,
+        );
+        editor.setPosition({ lineNumber: sel.startLineNumber, column: 1 });
+        setMode('NORMAL');
+        return;
+      }
     }
 
     // Visual mode actions
@@ -654,6 +721,16 @@ export function attachMonacoVim(
           );
         }
         return;
+      case 'V':
+        if (mode === 'VISUAL_LINE') {
+          editor.setPosition(pos);
+          setMode('NORMAL');
+        } else {
+          visualAnchor = { lineNumber: pos.lineNumber, column: 1 };
+          setMode('VISUAL_LINE');
+          applyVisualLineSelection(pos.lineNumber, pos.lineNumber);
+        }
+        return;
       case 'i':
         setMode('INSERT');
         return;
@@ -707,6 +784,7 @@ export function attachMonacoVim(
             );
             yankLinewise = false;
           }
+          lastEdit = { kind: 'x', count };
           executeRangeEdit(pos.lineNumber, pos.column, pos.lineNumber, endCol, '');
         }
         syncUi();
@@ -715,6 +793,7 @@ export function attachMonacoVim(
       case 'X': {
         if (pos.column > 1) {
           const startCol = Math.max(1, pos.column - count);
+          lastEdit = { kind: 'X', count };
           executeRangeEdit(pos.lineNumber, startCol, pos.lineNumber, pos.column, '');
           editor.setPosition({ lineNumber: pos.lineNumber, column: startCol });
         }
@@ -730,6 +809,7 @@ export function attachMonacoVim(
             );
             yankLinewise = false;
           }
+          lastEdit = { kind: 'D' };
           executeRangeEdit(pos.lineNumber, pos.column, pos.lineNumber, lineText.length + 1, '');
         }
         syncUi();
@@ -750,6 +830,7 @@ export function attachMonacoVim(
         return;
       }
       case 'S':
+        lastEdit = { kind: 'S' };
         deleteLines(pos.lineNumber, 1, true);
         return;
       case 'Y':
@@ -757,6 +838,7 @@ export function attachMonacoVim(
         return;
       case 'p': {
         if (!yankRegister) return;
+        lastEdit = { kind: 'p' };
         if (yankLinewise) {
           const lineText = lines[pos.lineNumber - 1] ?? '';
           executeRangeEdit(
@@ -777,6 +859,7 @@ export function attachMonacoVim(
       }
       case 'P': {
         if (!yankRegister) return;
+        lastEdit = { kind: 'P' };
         if (yankLinewise) {
           executeRangeEdit(pos.lineNumber, 1, pos.lineNumber, 1, `${yankRegister}\n`);
           editor.setPosition({ lineNumber: pos.lineNumber, column: 1 });
@@ -788,6 +871,7 @@ export function attachMonacoVim(
       }
       case 'J': {
         if (pos.lineNumber < lines.length && model) {
+          lastEdit = { kind: 'J' };
           const curText = model.getLineContent(pos.lineNumber);
           const nextText = model.getLineContent(pos.lineNumber + 1).trimStart();
           executeRangeEdit(
@@ -798,6 +882,82 @@ export function attachMonacoVim(
             nextText ? ` ${nextText}` : '',
           );
         }
+        syncUi();
+        return;
+      }
+      case '.': {
+        if (!lastEdit) {
+          statusNote = 'Nothing to repeat';
+          syncUi();
+          return;
+        }
+        if (lastEdit.kind === 'dd') {
+          deleteLines(pos.lineNumber, lastEdit.count, false);
+        } else if (lastEdit.kind === 'cc') {
+          deleteLines(pos.lineNumber, lastEdit.count, true);
+        } else if (lastEdit.kind === 'S') {
+          deleteLines(pos.lineNumber, 1, true);
+        } else if (lastEdit.kind === 'indent') {
+          editor.trigger('vim', 'editor.action.indentLines', null);
+        } else if (lastEdit.kind === 'outdent') {
+          editor.trigger('vim', 'editor.action.outdentLines', null);
+        } else if (lastEdit.kind === 'x') {
+          const lineText = lines[pos.lineNumber - 1] ?? '';
+          if (lineText.length > 0 && pos.column <= lineText.length) {
+            const endCol = Math.min(lineText.length + 1, pos.column + lastEdit.count);
+            executeRangeEdit(pos.lineNumber, pos.column, pos.lineNumber, endCol, '');
+          }
+        } else if (lastEdit.kind === 'X') {
+          if (pos.column > 1) {
+            const startCol = Math.max(1, pos.column - lastEdit.count);
+            executeRangeEdit(pos.lineNumber, startCol, pos.lineNumber, pos.column, '');
+            editor.setPosition({ lineNumber: pos.lineNumber, column: startCol });
+          }
+        } else if (lastEdit.kind === 'D') {
+          const lineText = lines[pos.lineNumber - 1] ?? '';
+          if (pos.column <= lineText.length) {
+            executeRangeEdit(pos.lineNumber, pos.column, pos.lineNumber, lineText.length + 1, '');
+          }
+        } else if (lastEdit.kind === 'J' && pos.lineNumber < lines.length && model) {
+          const curText = model.getLineContent(pos.lineNumber);
+          const nextText = model.getLineContent(pos.lineNumber + 1).trimStart();
+          executeRangeEdit(
+            pos.lineNumber,
+            curText.length + 1,
+            pos.lineNumber + 1,
+            model.getLineMaxColumn(pos.lineNumber + 1),
+            nextText ? ` ${nextText}` : '',
+          );
+        } else if (lastEdit.kind === 'op_motion' && model) {
+          const dest = computeVimMotion(lines, pos, lastEdit.motion, lastEdit.count);
+          const startIsBefore =
+            pos.lineNumber < dest.lineNumber ||
+            (pos.lineNumber === dest.lineNumber && pos.column <= dest.column);
+          const s = startIsBefore ? pos : dest;
+          const t = startIsBefore ? dest : pos;
+          const endCol = lastEdit.motion === '$' || lastEdit.motion === 'e' ? t.column + 1 : t.column;
+          executeRangeEdit(s.lineNumber, s.column, t.lineNumber, endCol, '');
+          editor.setPosition(s);
+          if (lastEdit.op === 'c') setMode('INSERT');
+        } else if (lastEdit.kind === 'p' && yankRegister) {
+          if (yankLinewise) {
+            const lineText = lines[pos.lineNumber - 1] ?? '';
+            executeRangeEdit(pos.lineNumber, lineText.length + 1, pos.lineNumber, lineText.length + 1, `\n${yankRegister}`);
+            editor.setPosition({ lineNumber: pos.lineNumber + 1, column: 1 });
+          } else {
+            const lineText = lines[pos.lineNumber - 1] ?? '';
+            const insertCol = Math.min(lineText.length + 1, pos.column + 1);
+            executeRangeEdit(pos.lineNumber, insertCol, pos.lineNumber, insertCol, yankRegister);
+          }
+        } else if (lastEdit.kind === 'P' && yankRegister) {
+          if (yankLinewise) {
+            executeRangeEdit(pos.lineNumber, 1, pos.lineNumber, 1, `${yankRegister}\n`);
+            editor.setPosition({ lineNumber: pos.lineNumber, column: 1 });
+          } else {
+            executeRangeEdit(pos.lineNumber, pos.column, pos.lineNumber, pos.column, yankRegister);
+          }
+        }
+        statusNote = 'Repeated last edit';
         syncUi();
         return;
       }

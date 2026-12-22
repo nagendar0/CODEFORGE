@@ -379,3 +379,272 @@ export async function runStressTest(params: RunStressTestParams): Promise<Stress
 
   return buildProgress('passed', total);
 }
+
+export interface ShrinkCounterexampleParams {
+  counterexample: StressCounterexample;
+  preset: StressGeneratorPreset | 'custom';
+  targetLanguageId: string;
+  targetCode: string;
+  bruteLanguageId: string;
+  bruteCode: string;
+  timeoutMs: number;
+  ignoreWhitespace: boolean;
+  maxAttempts?: number;
+  executeProgram: (req: ExecutionRequest) => Promise<ExecutionResult>;
+  signal?: AbortSignal;
+  onAttempt?: (attempt: number, maxAttempts: number, bestInput: string) => void;
+}
+
+export interface ShrinkCounterexampleResult {
+  counterexample: StressCounterexample;
+  attempts: number;
+  shrunk: boolean;
+  originalBytes: number;
+  shrunkBytes: number;
+}
+
+function parseIntList(line: string): number[] | null {
+  const tokens = line.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+  const nums: number[] = [];
+  for (const tok of tokens) {
+    if (!/^-?\d+$/.test(tok)) return null;
+    nums.push(Number(tok));
+  }
+  return nums;
+}
+
+function normalizePerm(values: number[]): number[] {
+  const indexed = values.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v || a.i - b.i);
+  const out = new Array<number>(values.length);
+  for (let rank = 0; rank < indexed.length; rank++) {
+    out[indexed[rank].i] = rank + 1;
+  }
+  return out;
+}
+
+function buildShrinkCandidates(
+  input: string,
+  preset: StressGeneratorPreset | 'custom',
+): string[] {
+  const lines = input.replace(/\r\n/g, '\n').trimEnd().split('\n');
+  if (lines.length === 0) return [];
+  const candidates: string[] = [];
+  const seen = new Set<string>([input.trimEnd()]);
+
+  const pushUnique = (next: string) => {
+    const clean = next.trimEnd();
+    if (!clean || seen.has(clean) || clean.length >= input.trimEnd().length) return;
+    seen.add(clean);
+    candidates.push(`${clean}\n`);
+  };
+
+  if (preset === 'array' && lines.length >= 2) {
+    const first = parseIntList(lines[0]);
+    const arr = parseIntList(lines[1]);
+    if (first && first.length === 1 && arr && arr.length === first[0] && arr.length > 1) {
+      const n = arr.length;
+      const tryLen = (len: number) => {
+        if (len >= 1 && len < n) {
+          pushUnique(`${len}\n${arr.slice(0, len).join(' ')}`);
+          pushUnique(`${len}\n${arr.slice(n - len).join(' ')}`);
+        }
+      };
+      tryLen(Math.max(1, Math.floor(n / 2)));
+      tryLen(n - 1);
+      for (let i = 0; i < Math.min(n, 6); i++) {
+        const without = arr.slice(0, i).concat(arr.slice(i + 1));
+        pushUnique(`${without.length}\n${without.join(' ')}`);
+      }
+      // Shrink integer magnitudes toward zero
+      for (let i = 0; i < n; i++) {
+        if (Math.abs(arr[i]) > 1) {
+          const reduced = arr.slice();
+          reduced[i] = Math.trunc(arr[i] / 2);
+          pushUnique(`${n}\n${reduced.join(' ')}`);
+        } else if (arr[i] !== 0) {
+          const reduced = arr.slice();
+          reduced[i] = 0;
+          pushUnique(`${n}\n${reduced.join(' ')}`);
+        }
+      }
+    }
+  } else if (preset === 'two_arrays' && lines.length >= 3) {
+    const first = parseIntList(lines[0]);
+    const a = parseIntList(lines[1]);
+    const b = parseIntList(lines[2]);
+    if (first && first.length === 1 && a && b && a.length === first[0] && b.length === first[0] && a.length > 1) {
+      const n = a.length;
+      for (const len of [Math.max(1, Math.floor(n / 2)), n - 1]) {
+        pushUnique(`${len}\n${a.slice(0, len).join(' ')}\n${b.slice(0, len).join(' ')}`);
+        pushUnique(`${len}\n${a.slice(n - len).join(' ')}\n${b.slice(n - len).join(' ')}`);
+      }
+      for (let i = 0; i < n; i++) {
+        if (Math.abs(a[i]) > 0) {
+          const ra = a.slice();
+          ra[i] = Math.trunc(ra[i] / 2);
+          pushUnique(`${n}\n${ra.join(' ')}\n${b.join(' ')}`);
+        }
+        if (Math.abs(b[i]) > 0) {
+          const rb = b.slice();
+          rb[i] = Math.trunc(rb[i] / 2);
+          pushUnique(`${n}\n${a.join(' ')}\n${rb.join(' ')}`);
+        }
+      }
+    }
+  } else if (preset === 'permutation' && lines.length >= 2) {
+    const first = parseIntList(lines[0]);
+    const perm = parseIntList(lines[1]);
+    if (first && first.length === 1 && perm && perm.length === first[0] && perm.length > 1) {
+      const n = perm.length;
+      for (const len of [Math.max(1, Math.floor(n / 2)), n - 1]) {
+        pushUnique(`${len}\n${normalizePerm(perm.slice(0, len)).join(' ')}`);
+        pushUnique(`${len}\n${normalizePerm(perm.slice(n - len)).join(' ')}`);
+      }
+    }
+  } else if (preset === 'string' && lines.length >= 2) {
+    const first = parseIntList(lines[0]);
+    const str = lines[1];
+    if (first && first.length === 1 && str.length === first[0] && str.length > 1) {
+      const n = str.length;
+      for (const len of [Math.max(1, Math.floor(n / 2)), n - 1]) {
+        pushUnique(`${len}\n${str.slice(0, len)}`);
+        pushUnique(`${len}\n${str.slice(n - len)}`);
+      }
+      for (let i = 0; i < Math.min(n, 6); i++) {
+        const dropped = str.slice(0, i) + str.slice(i + 1);
+        pushUnique(`${dropped.length}\n${dropped}`);
+      }
+    }
+  } else if ((preset === 'tree' || preset === 'graph') && lines.length >= 2) {
+    const header = parseIntList(lines[0]);
+    if (header && header.length >= 1) {
+      const edges = lines
+        .slice(1)
+        .map((l) => parseIntList(l))
+        .filter((e): e is number[] => Boolean(e && e.length === 2));
+      const n = header[0];
+      if (preset === 'graph') {
+        if (edges.length > 0) {
+          pushUnique(`${n} ${Math.floor(edges.length / 2)}\n${edges.slice(0, Math.floor(edges.length / 2)).map((e) => `${e[0]} ${e[1]}`).join('\n')}`);
+          for (let i = 0; i < Math.min(edges.length, 6); i++) {
+            const sub = edges.slice(0, i).concat(edges.slice(i + 1));
+            pushUnique(`${n} ${sub.length}\n${sub.map((e) => `${e[0]} ${e[1]}`).join('\n')}`);
+          }
+        }
+        if (n > 2) {
+          const reducedN = n - 1;
+          const kept = edges.filter(([u, v]) => u <= reducedN && v <= reducedN);
+          pushUnique(`${reducedN} ${kept.length}\n${kept.map((e) => `${e[0]} ${e[1]}`).join('\n')}`);
+        }
+      } else if (n > 2) {
+        const half = Math.max(2, Math.floor(n / 2));
+        for (const nextN of [half, n - 1]) {
+          const kept = edges.filter(([u, v]) => u <= nextN && v <= nextN);
+          if (kept.length === nextN - 1) {
+            pushUnique(`${nextN}\n${kept.map((e) => `${e[0]} ${e[1]}`).join('\n')}`);
+          }
+        }
+      }
+    }
+  }
+
+  // Generic fallback: drop lines from bottom or split numeric second line
+  if (candidates.length === 0 && lines.length > 1) {
+    pushUnique(lines.slice(0, lines.length - 1).join('\n'));
+  }
+
+  return candidates;
+}
+
+export async function shrinkCounterexample(
+  params: ShrinkCounterexampleParams,
+): Promise<ShrinkCounterexampleResult> {
+  const maxAttempts = Math.max(1, Math.min(80, params.maxAttempts ?? 40));
+  const originalBytes = params.counterexample.input.length;
+  let best = params.counterexample;
+  let attempts = 0;
+
+  const evalCandidate = async (
+    candidateInput: string,
+  ): Promise<StressCounterexample | null> => {
+    attempts += 1;
+    params.onAttempt?.(attempts, maxAttempts, best.input);
+
+    const bruteRes = await params.executeProgram({
+      jobId: `shrink-brute-${Date.now()}-${attempts}`,
+      languageId: params.bruteLanguageId,
+      code: params.bruteCode,
+      stdin: candidateInput,
+      timeoutMs: params.timeoutMs,
+    });
+    if (params.signal?.aborted || bruteRes.status !== 'succeeded') {
+      return null;
+    }
+
+    const targetRes = await params.executeProgram({
+      jobId: `shrink-tgt-${Date.now()}-${attempts}`,
+      languageId: params.targetLanguageId,
+      code: params.targetCode,
+      stdin: candidateInput,
+      timeoutMs: params.timeoutMs,
+    });
+    if (params.signal?.aborted || targetRes.status === 'terminated') {
+      return null;
+    }
+
+    if (targetRes.status === 'compile_error') return null;
+
+    if (targetRes.status !== 'succeeded') {
+      return {
+        ...best,
+        verdict: targetRes.status === 'timed_out' ? 'TLE' : 'RE',
+        input: candidateInput,
+        expectedOutput: bruteRes.stdout,
+        actualOutput: targetRes.stdout,
+        errorDetails: formatResultError(targetRes),
+        targetDurationMs: targetRes.durationMs,
+        bruteDurationMs: bruteRes.durationMs,
+      };
+    }
+
+    if (!compareStressOutputs(bruteRes.stdout, targetRes.stdout, params.ignoreWhitespace)) {
+      return {
+        ...best,
+        verdict: 'WA',
+        input: candidateInput,
+        expectedOutput: bruteRes.stdout,
+        actualOutput: targetRes.stdout,
+        errorDetails: undefined,
+        targetDurationMs: targetRes.durationMs,
+        bruteDurationMs: bruteRes.durationMs,
+      };
+    }
+    return null;
+  };
+
+  while (attempts < maxAttempts && !params.signal?.aborted) {
+    const candidates = buildShrinkCandidates(best.input, params.preset);
+    if (candidates.length === 0) break;
+
+    let improved = false;
+    for (const cand of candidates) {
+      if (attempts >= maxAttempts || params.signal?.aborted) break;
+      const hit = await evalCandidate(cand);
+      if (hit) {
+        best = hit;
+        improved = true;
+        break;
+      }
+    }
+    if (!improved) break;
+  }
+
+  return {
+    counterexample: best,
+    attempts,
+    shrunk: best.input.length < originalBytes,
+    originalBytes,
+    shrunkBytes: best.input.length,
+  };
+}

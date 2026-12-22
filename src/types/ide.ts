@@ -232,6 +232,8 @@ export interface TestCaseRunResult {
   errorMessage: string | null;
 }
 
+export type OutputCheckerMode = 'exact' | 'token' | 'float_1e6' | 'float_1e9';
+
 export interface EditorTab {
   id: string;
   index: number;
@@ -246,6 +248,8 @@ export interface EditorTab {
   debugTrace?: DebugTraceResult | null;
   breakpoints?: number[];
   inputMode?: 'stdin' | 'testcases';
+  checkerMode?: OutputCheckerMode;
+  caseTimeoutMs?: number;
   testCases?: TestCaseItem[];
   testCaseResults?: TestCaseRunResult[];
 }

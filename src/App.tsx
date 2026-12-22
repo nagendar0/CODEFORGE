@@ -53,6 +53,7 @@ import type {
   AppUpdateCheckResult,
   EditorTab,
   ExecutionResult,
+  OutputCheckerMode,
   RuntimeInstallResult,
   RuntimeProgressState,
   RuntimeStatus,
@@ -438,6 +439,16 @@ export default function App() {
                   ? t.breakpoints.filter((b): b is number => typeof b === 'number' && b > 0)
                   : [],
                 inputMode: t.inputMode === 'testcases' ? 'testcases' : 'stdin',
+                checkerMode:
+                  t.checkerMode === 'token' ||
+                  t.checkerMode === 'float_1e6' ||
+                  t.checkerMode === 'float_1e9'
+                    ? t.checkerMode
+                    : 'exact',
+                caseTimeoutMs:
+                  typeof t.caseTimeoutMs === 'number' && t.caseTimeoutMs >= 1000
+                    ? t.caseTimeoutMs
+                    : undefined,
                 testCases:
                   Array.isArray(t.testCases) && t.testCases.length > 0
                     ? t.testCases.map((tc, idx) => ({
@@ -1060,12 +1071,51 @@ export default function App() {
     [updateTabById],
   );
 
+  const handleChangeCheckerMode = useCallback(
+    (mode: OutputCheckerMode) => {
+      updateTabById(activeTabIdRef.current, (t) => ({ ...t, checkerMode: mode }));
+    },
+    [updateTabById],
+  );
+
+  const handleChangeCaseTimeout = useCallback(
+    (timeoutMs: number) => {
+      updateTabById(activeTabIdRef.current, (t) => ({ ...t, caseTimeoutMs: timeoutMs }));
+    },
+    [updateTabById],
+  );
+
+  const handleImportTestCases = useCallback(
+    (imported: TestCaseItem[], replace: boolean) => {
+      updateTabById(activeTabIdRef.current, (t) => ({
+        ...t,
+        testCases: replace ? imported : [...(t.testCases ?? []), ...imported],
+        testCaseResults: replace ? [] : t.testCaseResults,
+      }));
+    },
+    [updateTabById],
+  );
+
+  const handleReorderTabs = useCallback((fromTabId: string, toTabId: string) => {
+    setTabs((prev) => {
+      const fromIdx = prev.findIndex((t) => t.id === fromTabId);
+      const toIdx = prev.findIndex((t) => t.id === toTabId);
+      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return prev;
+      const next = prev.slice();
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
   const handleRunTestCases = useCallback(async () => {
     if (isRunning || isRunningCases || isDebugging) return;
     const cases = activeTab.testCases ?? [];
     if (cases.length === 0) return;
 
     const targetTabId = activeTab.id;
+    const checkerMode: OutputCheckerMode = activeTab.checkerMode ?? 'exact';
+    const effectiveTimeoutMs = activeTab.caseTimeoutMs ?? settings.defaultTimeoutMs;
     setIsRunning(true);
     setIsRunningCases(true);
     setIsDebugPlaying(false);
@@ -1084,13 +1134,13 @@ export default function App() {
           languageId: activeLanguage.id,
           code,
           stdin: tc.stdin,
-          timeoutMs: settings.defaultTimeoutMs,
+          timeoutMs: effectiveTimeoutMs,
           customCompilerPath: settings.customPaths[activeLanguage.id],
         });
         lastExecResult = execResult;
         const passed =
           execResult.status === 'succeeded' &&
-          doesOutputMatchExpected(execResult.stdout, tc.expectedOutput);
+          doesOutputMatchExpected(execResult.stdout, tc.expectedOutput, checkerMode);
         collected.push({
           caseId: tc.id,
           status: execResult.status,
@@ -1152,6 +1202,8 @@ export default function App() {
     isDebugging,
     activeTab.id,
     activeTab.testCases,
+    activeTab.checkerMode,
+    activeTab.caseTimeoutMs,
     activeLanguage.id,
     code,
     settings.defaultTimeoutMs,
@@ -2361,6 +2413,7 @@ export default function App() {
             onCloseTab={handleCloseTab}
             onRenameTab={handleRenameTab}
             onDuplicateTab={handleDuplicateTab}
+            onReorderTabs={handleReorderTabs}
             onChange={handleCodeChange}
             onSave={handleSaveShortcut}
             onReset={handleReset}
@@ -2419,6 +2472,8 @@ export default function App() {
                 sampleInput={activeLanguage.sampleInput}
                 collapsed={inputCollapsed}
                 inputMode={activeTab.inputMode ?? 'stdin'}
+                checkerMode={activeTab.checkerMode ?? 'exact'}
+                caseTimeoutMs={activeTab.caseTimeoutMs ?? settings.defaultTimeoutMs}
                 testCases={activeTab.testCases ?? []}
                 testCaseResults={activeTab.testCaseResults ?? []}
                 isRunningCases={isRunningCases}
@@ -2426,10 +2481,13 @@ export default function App() {
                 onChange={handleStdinChange}
                 onClear={handleStdinClear}
                 onChangeInputMode={handleChangeInputMode}
+                onChangeCheckerMode={handleChangeCheckerMode}
+                onChangeCaseTimeout={handleChangeCaseTimeout}
                 onAddTestCase={handleAddTestCase}
                 onDuplicateTestCase={handleDuplicateTestCase}
                 onUpdateTestCase={handleUpdateTestCase}
                 onDeleteTestCase={handleDeleteTestCase}
+                onImportTestCases={handleImportTestCases}
                 onRunTestCases={handleRunTestCases}
                 onOpenStressTester={handleOpenStressTester}
               />
@@ -2475,6 +2533,7 @@ export default function App() {
                 onAddWatch={handleAddWatch}
                 onRemoveWatch={handleRemoveWatch}
                 inputMode={activeTab.inputMode ?? 'stdin'}
+                checkerMode={activeTab.checkerMode ?? 'exact'}
                 testCases={activeTab.testCases ?? []}
                 testCaseResults={activeTab.testCaseResults ?? []}
                 isRunningCases={isRunningCases}

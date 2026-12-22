@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   FlaskConical,
   Loader2,
+  Minimize2,
   Play,
   Plus,
   Square,
@@ -17,6 +18,7 @@ import type { EditorTab } from '../../types/ide';
 import {
   STRESS_PRESET_LABELS,
   runStressTest,
+  shrinkCounterexample,
   type StressGeneratorPreset,
   type StressTestProgress,
 } from '../../utils/stressTest';
@@ -94,6 +96,7 @@ export function StressTestModal({
 }: StressTestModalProps) {
   const [targetTabId, setTargetTabId] = useState(activeTabId);
   const [isRunning, setIsRunning] = useState(false);
+  const [isShrinking, setIsShrinking] = useState(false);
   const [progress, setProgress] = useState<StressTestProgress | null>(null);
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -190,6 +193,39 @@ export function StressTestModal({
     const jobId = activeJobIdRef.current;
     if (jobId) {
       void ideBridge.stopExecution(jobId);
+    }
+  };
+
+  const handleShrink = async () => {
+    if (isRunning || isShrinking || !progress?.counterexample) return;
+    const ce = progress.counterexample;
+    if (ce.verdict === 'CE' || ce.verdict === 'BRUTE_ERR') return;
+    setIsShrinking(true);
+    setFeedbackNotice('Shrinking counterexample...');
+    try {
+      const res = await shrinkCounterexample({
+        counterexample: ce,
+        preset: draft.generatorMode === 'preset' ? draft.generatorPreset : 'custom',
+        targetLanguageId: targetTab.languageId,
+        targetCode: targetTab.code,
+        bruteLanguageId: draft.bruteLanguageId,
+        bruteCode: draft.bruteCode,
+        timeoutMs: draft.timeoutMs,
+        ignoreWhitespace: draft.ignoreWhitespace,
+        executeProgram: (req) => ideBridge.executeProgram(req),
+      });
+      setProgress((prev) =>
+        prev ? { ...prev, counterexample: res.counterexample } : prev,
+      );
+      setFeedbackNotice(
+        res.shrunk
+          ? `Shrunk failing input from ${res.originalBytes} to ${res.shrunkBytes} chars (${res.attempts} checks).`
+          : `Input is already minimal (${res.attempts} checks tried).`,
+      );
+    } catch {
+      setFeedbackNotice('Could not shrink counterexample further.');
+    } finally {
+      setIsShrinking(false);
     }
   };
 
@@ -623,6 +659,23 @@ export function StressTestModal({
                     </div>
 
                     <div className="flex items-center gap-2 flex-wrap">
+                      {(progress.counterexample.verdict === 'WA' ||
+                        progress.counterexample.verdict === 'RE' ||
+                        progress.counterexample.verdict === 'TLE') && (
+                        <button
+                          type="button"
+                          disabled={isRunning || isShrinking}
+                          onClick={() => void handleShrink()}
+                          className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-xs font-medium text-amber-300 disabled:opacity-50"
+                        >
+                          {isShrinking ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Minimize2 className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isShrinking ? 'Shrinking...' : 'Shrink'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {

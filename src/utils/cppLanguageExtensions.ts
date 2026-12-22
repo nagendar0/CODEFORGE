@@ -22,6 +22,7 @@ export interface CppExtTypeSpec {
     | 'deque'
     | 'list'
     | 'map'
+    | 'multimap'
     | 'unordered_map'
     | 'stack'
     | 'queue'

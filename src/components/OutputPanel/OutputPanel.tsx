@@ -25,6 +25,7 @@ import type {
   DebugTraceResult,
   ExecutionResult,
   LanguageDefinition,
+  OutputCheckerMode,
   RuntimeInstallResult,
   RuntimeProgressState,
   RuntimeStatus,
@@ -37,6 +38,7 @@ import {
 } from '../../utils/debugWatch';
 import { isRuntimeActive } from '../../utils/runtimeStatus';
 import {
+  OUTPUT_CHECKER_LABELS,
   buildOutputDiff,
   getExecutionVerdict,
   getTestCaseVerdict,
@@ -68,6 +70,7 @@ interface OutputPanelProps {
   onAddWatch?: (expr: string) => void;
   onRemoveWatch?: (expr: string) => void;
   inputMode?: 'stdin' | 'testcases';
+  checkerMode?: OutputCheckerMode;
   testCases?: TestCaseItem[];
   testCaseResults?: TestCaseRunResult[];
   isRunningCases?: boolean;
@@ -96,6 +99,7 @@ export const OutputPanel = memo(function OutputPanel({
   onAddWatch,
   onRemoveWatch,
   inputMode = 'stdin',
+  checkerMode = 'exact',
   testCases = [],
   testCaseResults = [],
   isRunningCases = false,
@@ -377,8 +381,12 @@ export const OutputPanel = memo(function OutputPanel({
   const selectedCaseVerdict = selectedCaseResult ? getTestCaseVerdict(selectedCaseResult) : null;
   const selectedCaseDiff = useMemo(() => {
     if (!selectedCaseResult) return null;
-    return buildOutputDiff(selectedCaseMeta?.expectedOutput ?? '', selectedCaseResult.stdout ?? '');
-  }, [selectedCaseMeta?.expectedOutput, selectedCaseResult]);
+    return buildOutputDiff(
+      selectedCaseMeta?.expectedOutput ?? '',
+      selectedCaseResult.stdout ?? '',
+      checkerMode,
+    );
+  }, [selectedCaseMeta?.expectedOutput, selectedCaseResult, checkerMode]);
   const effectiveCaseViewMode: 'diff' | 'raw' =
     caseViewMode ??
     (selectedCaseResult && !selectedCaseResult.passed && (selectedCaseMeta?.expectedOutput ?? '').length > 0
@@ -928,29 +936,39 @@ export const OutputPanel = memo(function OutputPanel({
                       })}
                     </div>
 
-                    <div className="flex items-center rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] p-0.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setCaseViewMode('diff')}
-                        className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
-                          effectiveCaseViewMode === 'diff'
-                            ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
-                            : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
-                        }`}
-                      >
-                        Diff
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCaseViewMode('raw')}
-                        className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
-                          effectiveCaseViewMode === 'raw'
-                            ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
-                            : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
-                        }`}
-                      >
-                        Raw
-                      </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {checkerMode !== 'exact' && (
+                        <span
+                          title={OUTPUT_CHECKER_LABELS[checkerMode].description}
+                          className="px-1.5 py-0.5 rounded border border-sky-500/35 bg-sky-500/10 text-sky-400 font-mono text-[10px] font-medium"
+                        >
+                          {OUTPUT_CHECKER_LABELS[checkerMode].shortLabel}
+                        </span>
+                      )}
+                      <div className="flex items-center rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)] p-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setCaseViewMode('diff')}
+                          className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                            effectiveCaseViewMode === 'diff'
+                              ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
+                              : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                          }`}
+                        >
+                          Diff
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCaseViewMode('raw')}
+                          className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                            effectiveCaseViewMode === 'raw'
+                              ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
+                              : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                          }`}
+                        >
+                          Raw
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -963,8 +981,10 @@ export const OutputPanel = memo(function OutputPanel({
                       )}
                       {selectedCaseDiff.mismatchCount > 0 ? (
                         <span className="text-rose-400">
-                          First difference at line {selectedCaseDiff.firstDiffLine} · {selectedCaseDiff.mismatchCount} mismatching{' '}
-                          {selectedCaseDiff.mismatchCount === 1 ? 'line' : 'lines'}
+                          First difference at {checkerMode === 'exact' ? 'line' : 'token'} {selectedCaseDiff.firstDiffLine} · {selectedCaseDiff.mismatchCount} mismatching{' '}
+                          {checkerMode === 'exact'
+                            ? selectedCaseDiff.mismatchCount === 1 ? 'line' : 'lines'
+                            : selectedCaseDiff.mismatchCount === 1 ? 'token' : 'tokens'}
                         </span>
                       ) : (
                         <span className="text-amber-400">
@@ -989,8 +1009,12 @@ export const OutputPanel = memo(function OutputPanel({
                   {effectiveCaseViewMode === 'diff' && selectedCaseDiff ? (
                     <div className="rounded border border-[var(--cf-border)] overflow-hidden font-mono text-[11px]">
                       <div className="grid grid-cols-2 border-b border-[var(--cf-border)] bg-[var(--cf-bg-elevated)]/70 text-[10px] font-sans font-semibold uppercase tracking-wide text-[var(--cf-text-muted)]">
-                        <div className="px-2.5 py-1 border-r border-[var(--cf-border)]">Expected</div>
-                        <div className="px-2.5 py-1">Actual</div>
+                        <div className="px-2.5 py-1 border-r border-[var(--cf-border)]">
+                          {checkerMode === 'exact' ? 'Expected' : 'Expected Token'}
+                        </div>
+                        <div className="px-2.5 py-1">
+                          {checkerMode === 'exact' ? 'Actual' : 'Actual Token'}
+                        </div>
                       </div>
                       <div className="max-h-64 overflow-auto divide-y divide-[var(--cf-border)]/40 bg-[var(--cf-bg-app)]">
                         {selectedCaseDiff.rows.length === 0 ? (

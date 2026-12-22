@@ -108,6 +108,23 @@ export const CPP_STDLIB_EXTRA_GLOBAL_KEYS = [
   'DBL_MAX',
   'DBL_MIN',
   'EOF',
+  'hex',
+  'oct',
+  'dec',
+  '__builtin_popcount',
+  '__builtin_popcountl',
+  '__builtin_popcountll',
+  '__builtin_clz',
+  '__builtin_clzll',
+  '__builtin_ctz',
+  '__builtin_ctzll',
+  '__builtin_parity',
+  '__builtin_parityll',
+  'next_permutation',
+  'prev_permutation',
+  'nth_element',
+  'partial_sort',
+  'stable_sort',
 ];
 
 function tokenizeCpp(source: string): Token[] {
@@ -485,7 +502,7 @@ function registerContainerSpec(
   args: Array<{ canonical: string; display: string }>,
   specs: Map<string, StlTypeSpec>,
 ): { canonical: string; display: string } {
-  const c = containerName === 'multimap' ? 'map' : containerName;
+  const c = containerName;
 
   if (c === 'set' || c === 'unordered_set' || c === 'multiset') {
     const elem = args[0] ?? { canonical: 'int', display: 'int' };
@@ -550,14 +567,18 @@ function registerContainerSpec(
     return { canonical, display };
   }
 
-  if (c === 'map' || c === 'unordered_map') {
+  if (c === 'map' || c === 'multimap' || c === 'unordered_map') {
     const key = args[0] ?? { canonical: 'int', display: 'int' };
     const val = args[1] ?? { canonical: 'int', display: 'int' };
     const isDesc =
-      c === 'map' &&
+      (c === 'map' || c === 'multimap') &&
       args.slice(2).some((a) => a.canonical.includes('__cf_greater') || a.display.includes('greater'));
     const prefix =
-      c === 'map' ? (isDesc ? '__cf_map_desc__' : '__cf_map__') : '__cf_umap__';
+      c === 'map'
+        ? (isDesc ? '__cf_map_desc__' : '__cf_map__')
+        : c === 'multimap'
+          ? (isDesc ? '__cf_mmap_desc__' : '__cf_mmap__')
+          : '__cf_umap__';
     const canonical = `${prefix}${sanitizeTypeTag(key.canonical)}__${sanitizeTypeTag(val.canonical)}`;
     const display = isDesc
       ? `${c}<${key.display}, ${val.display}, greater<${key.display}>>`
@@ -2659,6 +2680,33 @@ function registerStringClass(rt: JscppRt, iterType: JscppType): JscppType {
     rt.intTypeLiteral,
   );
 
+  const makeCharSetSearch = (fromEnd: boolean, negate: boolean) =>
+    (_rt: JscppRt, self: JscppVal, needle: JscppVal, posVal?: JscppVal) => {
+      const s = String((self.v as { __str?: string })?.__str ?? '');
+      const chars = extractJsString(rt, needle);
+      const charSet = new Set<string>(chars.split(''));
+      if (!fromEnd) {
+        const start = posVal ? Math.max(0, Number(posVal.v)) : 0;
+        for (let i = start; i < s.length; i++) {
+          const hit = charSet.has(s[i]);
+          if (negate ? !hit : hit) return rt.val(rt.intTypeLiteral, i);
+        }
+        return rt.val(rt.intTypeLiteral, -1);
+      }
+      const startRaw = posVal !== undefined ? Number(posVal.v) : s.length - 1;
+      const start = startRaw < 0 || startRaw >= s.length ? s.length - 1 : startRaw;
+      for (let i = start; i >= 0; i--) {
+        const hit = charSet.has(s[i]);
+        if (negate ? !hit : hit) return rt.val(rt.intTypeLiteral, i);
+      }
+      return rt.val(rt.intTypeLiteral, -1);
+    };
+
+  rt.regFunc(makeCharSetSearch(false, false), strType, 'find_first_of', ['?'], rt.intTypeLiteral);
+  rt.regFunc(makeCharSetSearch(true, false), strType, 'find_last_of', ['?'], rt.intTypeLiteral);
+  rt.regFunc(makeCharSetSearch(false, true), strType, 'find_first_not_of', ['?'], rt.intTypeLiteral);
+  rt.regFunc(makeCharSetSearch(true, true), strType, 'find_last_not_of', ['?'], rt.intTypeLiteral);
+
   rt.regFunc(
     (_rt: JscppRt, self: JscppVal, other: JscppVal) => {
       (self.v as { __str: string }).__str =
@@ -2805,6 +2853,27 @@ function registerStringClass(rt: JscppRt, iterType: JscppType): JscppType {
           const outVal = rt.makeCharArrayFromString(text);
           return origOutShift(_rt, _cout, outVal);
         }
+        const base = manips?.config?.base;
+        if (
+          (base === 16 || base === 8) &&
+          t?.t &&
+          rt.isPrimitiveType(t.t) &&
+          !rt.isFloatType(t.t) &&
+          !rt.isBoolType(t.t) &&
+          !(t.t.name ?? '').includes('char')
+        ) {
+          const tName = t.t.name ?? '';
+          let formatted: string;
+          if (is64BitType(t.t) || typeof t.v === 'bigint') {
+            formatted = BigInt.asUintN(64, toBigIntExact(t.v)).toString(base);
+          } else if (tName.includes('short')) {
+            formatted = (Math.trunc(Number(t.v)) & 0xffff).toString(base);
+          } else {
+            formatted = (Math.trunc(Number(t.v)) >>> 0).toString(base);
+          }
+          const outVal = rt.makeCharArrayFromString(formatted);
+          return origOutShift(_rt, _cout, outVal);
+        }
         if (
           t?.t &&
           rt.isPrimitiveType(t.t) &&
@@ -2866,6 +2935,27 @@ function registerStringClass(rt: JscppRt, iterType: JscppType): JscppType {
       rt.scope[0].variables['noboolalpha'] = {
         t: boolManipType,
         v: { name: 'boolalpha', f(cfg: Record<string, unknown>) { cfg.boolalpha = false; } },
+        left: false,
+      };
+    }
+    if (!rt.scope[0].variables['hex']) {
+      rt.scope[0].variables['hex'] = {
+        t: boolManipType,
+        v: { name: 'hex', f(cfg: Record<string, unknown>) { cfg.base = 16; } },
+        left: false,
+      };
+    }
+    if (!rt.scope[0].variables['oct']) {
+      rt.scope[0].variables['oct'] = {
+        t: boolManipType,
+        v: { name: 'oct', f(cfg: Record<string, unknown>) { cfg.base = 8; } },
+        left: false,
+      };
+    }
+    if (!rt.scope[0].variables['dec']) {
+      rt.scope[0].variables['dec'] = {
+        t: boolManipType,
+        v: { name: 'dec', f(cfg: Record<string, unknown>) { cfg.base = 10; } },
         left: false,
       };
     }
@@ -3716,7 +3806,8 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
     valType: valTypeName,
   });
 
-  const ordered = spec.kind === 'map';
+  const isMulti = spec.kind === 'multimap';
+  const ordered = spec.kind === 'map' || isMulti;
   const descOrder = Boolean(spec.minHeap);
   const cmpKey = (a: JscppVal, b: JscppVal) =>
     descOrder ? -compareJscppValues(rt, a, b) : compareJscppValues(rt, a, b);
@@ -3757,10 +3848,27 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
     return -1;
   };
 
+  const findBoundIdx = (mapObj: JscppVal, rawKey: JscppVal, upper: boolean): number => {
+    const keyType = resolveTypeByName(rt, keyTypeName);
+    const k = coerceToType(rt, keyType, rawKey);
+    const entries = (mapObj.v as { __mapEntries: Array<{ key: JscppVal; val: JscppVal }> })
+      .__mapEntries;
+    let lo = 0;
+    let hi = entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const c = cmpKey(entries[mid].key, k);
+      if (upper ? c <= 0 : c < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+
   const insertEntry = (
     mapObj: JscppVal,
     rawKey: JscppVal,
     rawVal?: JscppVal,
+    allowDuplicate = false,
   ): number => {
     const keyType = resolveTypeByName(rt, keyTypeName);
     const valType = resolveTypeByName(rt, valTypeName);
@@ -3768,14 +3876,17 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
     const v = rawVal ? coerceToType(rt, valType, rawVal) : makeZeroDefaultValue(rt, valType);
     const entries = (mapObj.v as { __mapEntries: Array<{ key: JscppVal; val: JscppVal }> })
       .__mapEntries;
-    const existing = findEntryIdx(mapObj, k);
-    if (existing !== -1) return existing;
+    if (!allowDuplicate) {
+      const existing = findEntryIdx(mapObj, k);
+      if (existing !== -1) return existing;
+    }
     if (ordered) {
       let lo = 0;
       let hi = entries.length;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (cmpKey(entries[mid].key, k) < 0) lo = mid + 1;
+        const c = cmpKey(entries[mid].key, k);
+        if (allowDuplicate ? c <= 0 : c < 0) lo = mid + 1;
         else hi = mid;
       }
       entries.splice(lo, 0, { key: k, val: v });
@@ -3785,11 +3896,13 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
     return entries.length - 1;
   };
 
-  regOpAny(rt, mapType, '[]', (_rt: JscppRt, self: JscppVal, rawKey: JscppVal) => {
-    const idx = insertEntry(self, rawKey);
-    return (self.v as { __mapEntries: Array<{ key: JscppVal; val: JscppVal }> }).__mapEntries[idx]
-      .val;
-  });
+  if (!isMulti) {
+    regOpAny(rt, mapType, '[]', (_rt: JscppRt, self: JscppVal, rawKey: JscppVal) => {
+      const idx = insertEntry(self, rawKey, undefined, false);
+      return (self.v as { __mapEntries: Array<{ key: JscppVal; val: JscppVal }> }).__mapEntries[idx]
+        .val;
+    });
+  }
 
   regOpAny(rt, mapType, '=', (_rt: JscppRt, l: JscppVal, r: JscppVal) => {
     const src =
@@ -3803,38 +3916,43 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
     return l;
   });
 
+  const insertOrEmplace = (_rt: JscppRt, self: JscppVal, ...args: JscppVal[]) => {
+    const pairVal = args[0];
+    const bag = pairVal?.v as {
+      __cfKind?: string;
+      __items?: JscppVal[];
+      members?: Record<string, JscppVal>;
+    };
+    let firstArg: JscppVal | undefined;
+    let secondArg: JscppVal | undefined;
+    if (args.length >= 2) {
+      firstArg = args[0];
+      secondArg = args[1];
+    } else if (bag?.__cfKind === 'init_list' && Array.isArray(bag.__items)) {
+      firstArg = bag.__items[0];
+      secondArg = bag.__items[1];
+    } else if (bag?.members) {
+      firstArg = bag.members.first;
+      secondArg = bag.members.second;
+    }
+    if (!firstArg) return makeIter(self, 0);
+    const idx = insertEntry(self, firstArg, secondArg, isMulti);
+    return makeIter(self, idx);
+  };
+  rt.regFunc(insertOrEmplace, mapType, 'insert', ['?'], iterType);
+  rt.regFunc(insertOrEmplace, mapType, 'emplace', ['?'], iterType);
   rt.regFunc(
-    (_rt: JscppRt, self: JscppVal, ...args: JscppVal[]) => {
-      const pairVal = args[0];
-      const bag = pairVal?.v as {
-        __cfKind?: string;
-        __items?: JscppVal[];
-        members?: Record<string, JscppVal>;
-      };
-      let firstArg: JscppVal | undefined;
-      let secondArg: JscppVal | undefined;
-      if (args.length >= 2) {
-        firstArg = args[0];
-        secondArg = args[1];
-      } else if (bag?.__cfKind === 'init_list' && Array.isArray(bag.__items)) {
-        firstArg = bag.__items[0];
-        secondArg = bag.__items[1];
-      } else if (bag?.members) {
-        firstArg = bag.members.first;
-        secondArg = bag.members.second;
+    (_rt: JscppRt, self: JscppVal, rawKey: JscppVal) => {
+      const keyType = resolveTypeByName(rt, keyTypeName);
+      const fp = keyFingerprint(rt, coerceToType(rt, keyType, rawKey));
+      const entries = (self.v as { __mapEntries: Array<{ key: JscppVal; val: JscppVal }> })
+        .__mapEntries;
+      let cnt = 0;
+      for (const e of entries) {
+        if (keyFingerprint(rt, e.key) === fp) cnt++;
       }
-      if (!firstArg) return makeIter(self, 0);
-      const idx = insertEntry(self, firstArg, secondArg);
-      return makeIter(self, idx);
+      return rt.val(rt.intTypeLiteral, cnt);
     },
-    mapType,
-    'insert',
-    ['?'],
-    iterType,
-  );
-  rt.regFunc(
-    (_rt: JscppRt, self: JscppVal, rawKey: JscppVal) =>
-      rt.val(rt.intTypeLiteral, findEntryIdx(self, rawKey) !== -1 ? 1 : 0),
     mapType,
     'count',
     ['?'],
@@ -3860,6 +3978,50 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
     ['?'],
     iterType,
   );
+  if (ordered) {
+    rt.regFunc(
+      (_rt: JscppRt, self: JscppVal, rawKey: JscppVal) =>
+        makeIter(self, findBoundIdx(self, rawKey, false)),
+      mapType,
+      'lower_bound',
+      ['?'],
+      iterType,
+    );
+    rt.regFunc(
+      (_rt: JscppRt, self: JscppVal, rawKey: JscppVal) =>
+        makeIter(self, findBoundIdx(self, rawKey, true)),
+      mapType,
+      'upper_bound',
+      ['?'],
+      iterType,
+    );
+    const rangePairName = `__cf_pair__cf_iter__cf_iter`;
+    registerPairSpec(rt, {
+      canonicalName: rangePairName,
+      displayName: 'pair<iterator, iterator>',
+      kind: 'pair',
+      keyType: '__cf_iter',
+      valType: '__cf_iter',
+    });
+    const rangePairType: JscppType = { type: 'class', name: rangePairName };
+    rt.regFunc(
+      (_rt: JscppRt, self: JscppVal, rawKey: JscppVal) => {
+        const lo = findBoundIdx(self, rawKey, false);
+        const hi = findBoundIdx(self, rawKey, true);
+        return rt.val(rangePairType, {
+          __cfKind: 'pair',
+          members: {
+            first: makeIter(self, lo),
+            second: makeIter(self, hi),
+          },
+        });
+      },
+      mapType,
+      'equal_range',
+      ['?'],
+      rangePairType,
+    );
+  }
   rt.regFunc(
     (_rt: JscppRt, self: JscppVal, target: JscppVal) => {
       const entries = (self.v as { __mapEntries: Array<{ key: JscppVal; val: JscppVal }> })
@@ -3869,12 +4031,17 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
         if (idx >= 0 && idx < entries.length) entries.splice(idx, 1);
         return makeIter(self, idx);
       }
-      const idx = findEntryIdx(self, target);
-      if (idx !== -1) {
-        entries.splice(idx, 1);
-        return rt.val(rt.intTypeLiteral, 1);
+      const keyType = resolveTypeByName(rt, keyTypeName);
+      const fp = keyFingerprint(rt, coerceToType(rt, keyType, target));
+      let removed = 0;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (keyFingerprint(rt, entries[i].key) === fp) {
+          entries.splice(i, 1);
+          removed++;
+          if (!isMulti) break;
+        }
       }
-      return rt.val(rt.intTypeLiteral, 0);
+      return rt.val(rt.intTypeLiteral, removed);
     },
     mapType,
     'erase',
@@ -4791,6 +4958,265 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
   if (!('stoull' in gVars)) rt.regFunc(makeStoi(rt.primitiveType('unsigned long long'), false), 'global', 'stoull', ['?'], rt.primitiveType('unsigned long long'));
   if (!('stod' in gVars)) rt.regFunc(makeStoi(rt.doubleTypeLiteral, true), 'global', 'stod', ['?'], rt.doubleTypeLiteral);
   if (!('stof' in gVars)) rt.regFunc(makeStoi(rt.floatTypeLiteral, true), 'global', 'stof', ['?'], rt.floatTypeLiteral);
+
+  // Competitive-programming bit manipulation builtins
+  const toUnsignedBits = (val: JscppVal, bits: 32 | 64): bigint => {
+    const bi = typeof val.v === 'bigint' ? val.v : BigInt(Math.trunc(Number(val.v)));
+    return bits === 64 ? BigInt.asUintN(64, bi) : BigInt.asUintN(32, bi);
+  };
+  const popcountBig = (x: bigint): number => {
+    let v = x;
+    let c = 0;
+    while (v !== 0n) {
+      v &= v - 1n;
+      c++;
+    }
+    return c;
+  };
+  const clzBig = (x: bigint, bits: 32 | 64): number => {
+    if (x === 0n) return bits;
+    let lead = 0;
+    for (let i = bits - 1; i >= 0; i--) {
+      if ((x >> BigInt(i)) & 1n) break;
+      lead++;
+    }
+    return lead;
+  };
+  const ctzBig = (x: bigint, bits: 32 | 64): number => {
+    if (x === 0n) return bits;
+    let trail = 0;
+    let v = x;
+    while ((v & 1n) === 0n) {
+      v >>= 1n;
+      trail++;
+    }
+    return trail;
+  };
+
+  if (!('__builtin_popcount' in gVars)) {
+    rt.regFunc((_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.intTypeLiteral, popcountBig(toUnsignedBits(x, 32))), 'global', '__builtin_popcount', ['?'], rt.intTypeLiteral);
+  }
+  if (!('__builtin_popcountl' in gVars)) {
+    rt.regFunc((_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.intTypeLiteral, popcountBig(toUnsignedBits(x, 64))), 'global', '__builtin_popcountl', ['?'], rt.intTypeLiteral);
+  }
+  if (!('__builtin_popcountll' in gVars)) {
+    rt.regFunc((_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.intTypeLiteral, popcountBig(toUnsignedBits(x, 64))), 'global', '__builtin_popcountll', ['?'], rt.intTypeLiteral);
+  }
+  if (!('__builtin_clz' in gVars)) {
+    rt.regFunc((_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.intTypeLiteral, clzBig(toUnsignedBits(x, 32), 32)), 'global', '__builtin_clz', ['?'], rt.intTypeLiteral);
+  }
+  if (!('__builtin_clzll' in gVars)) {
+    rt.regFunc((_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.intTypeLiteral, clzBig(toUnsignedBits(x, 64), 64)), 'global', '__builtin_clzll', ['?'], rt.intTypeLiteral);
+  }
+  if (!('__builtin_ctz' in gVars)) {
+    rt.regFunc((_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.intTypeLiteral, ctzBig(toUnsignedBits(x, 32), 32)), 'global', '__builtin_ctz', ['?'], rt.intTypeLiteral);
+  }
+  if (!('__builtin_ctzll' in gVars)) {
+    rt.regFunc((_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.intTypeLiteral, ctzBig(toUnsignedBits(x, 64), 64)), 'global', '__builtin_ctzll', ['?'], rt.intTypeLiteral);
+  }
+  if (!('__builtin_parity' in gVars)) {
+    rt.regFunc((_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.intTypeLiteral, popcountBig(toUnsignedBits(x, 32)) & 1), 'global', '__builtin_parity', ['?'], rt.intTypeLiteral);
+  }
+  if (!('__builtin_parityll' in gVars)) {
+    rt.regFunc((_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.intTypeLiteral, popcountBig(toUnsignedBits(x, 64)) & 1), 'global', '__builtin_parityll', ['?'], rt.intTypeLiteral);
+  }
+
+  // Competitive-programming ordering & permutation helpers
+  const makeSortSliceFn = (comp?: JscppVal, reverseOrder = false) => {
+    const isDescMarker =
+      reverseOrder ||
+      (comp?.t?.type === 'class' &&
+        comp.t.name === '__cf_comp_marker' &&
+        (comp.v as { __dir?: string }).__dir === 'desc');
+    const isCustomFn = comp && (rt.isFunctionType(comp.t) || rt.isFunctionPointerType(comp.t));
+    return (a: JscppVal, b: JscppVal) => {
+      if (isCustomFn && comp) {
+        const cmp = runJscppComparator(rt, comp, a, b) ? -1 : runJscppComparator(rt, comp, b, a) ? 1 : 0;
+        return reverseOrder ? -cmp : cmp;
+      }
+      const cmp = compareJscppValues(rt, a, b);
+      return isDescMarker ? -cmp : cmp;
+    };
+  };
+
+  if (!('stable_sort' in gVars)) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, beginVal: JscppVal, endVal: JscppVal, comp?: JscppVal) => {
+        const sliceInfo = resolveSliceForIterPair(rt, beginVal, endVal);
+        if (!sliceInfo) return;
+        const { kind, start, end, reverseOrder, container } = sliceInfo;
+        if (kind === 'string') {
+          const s = String((container.v as { __str?: string }).__str ?? '');
+          const isDesc =
+            Boolean(reverseOrder) ||
+            (comp?.t?.type === 'class' &&
+              comp.t.name === '__cf_comp_marker' &&
+              (comp.v as { __dir?: string }).__dir === 'desc');
+          const chars = s.slice(start, end).split('');
+          chars.sort((a, b) => (isDesc ? (b < a ? -1 : b > a ? 1 : 0) : a < b ? -1 : a > b ? 1 : 0));
+          (container.v as { __str: string }).__str = s.slice(0, start) + chars.join('') + s.slice(end);
+          return;
+        }
+        const arr =
+          kind === 'c_array'
+            ? (container.v as { target: JscppVal[] }).target
+            : (container.v as { __items: JscppVal[] }).__items;
+        const cmpFn = makeSortSliceFn(comp, Boolean(reverseOrder));
+        const sub = arr.slice(start, end).map((val, idx) => ({ val, idx }));
+        sub.sort((a, b) => cmpFn(a.val, b.val) || a.idx - b.idx);
+        for (let k = 0; k < sub.length; k++) {
+          arr[start + k] = sub[k].val;
+        }
+      },
+      'global',
+      'stable_sort',
+      ['?'],
+      rt.voidTypeLiteral,
+    );
+  }
+
+  const getIterIndex = (kind: string, itVal: JscppVal): number => {
+    if (kind === 'c_array') return Number((itVal.v as { position?: number }).position ?? 0);
+    return Number((itVal.v as { __idx?: number }).__idx ?? 0);
+  };
+
+  if (!('partial_sort' in gVars)) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, beginVal: JscppVal, midVal: JscppVal, endVal: JscppVal, comp?: JscppVal) => {
+        const sliceInfo = resolveSliceForIterPair(rt, beginVal, endVal);
+        if (!sliceInfo || sliceInfo.start >= sliceInfo.end) return;
+        const { kind, start, end, reverseOrder, container } = sliceInfo;
+        const midIdx = Math.max(start, Math.min(end, getIterIndex(kind, midVal)));
+        if (kind === 'string') {
+          const s = String((container.v as { __str?: string }).__str ?? '');
+          const isDesc =
+            Boolean(reverseOrder) ||
+            (comp?.t?.type === 'class' &&
+              comp.t.name === '__cf_comp_marker' &&
+              (comp.v as { __dir?: string }).__dir === 'desc');
+          const chars = s.slice(start, end).split('');
+          chars.sort((a, b) => (isDesc ? (b < a ? -1 : b > a ? 1 : 0) : a < b ? -1 : a > b ? 1 : 0));
+          (container.v as { __str: string }).__str = s.slice(0, start) + chars.join('') + s.slice(end);
+          return;
+        }
+        const arr =
+          kind === 'c_array'
+            ? (container.v as { target: JscppVal[] }).target
+            : (container.v as { __items: JscppVal[] }).__items;
+        const sub = arr.slice(start, end);
+        sub.sort(makeSortSliceFn(comp, Boolean(reverseOrder)));
+        for (let k = 0; k < sub.length; k++) {
+          if (start + k < midIdx || k < sub.length) arr[start + k] = sub[k];
+        }
+      },
+      'global',
+      'partial_sort',
+      ['?'],
+      rt.voidTypeLiteral,
+    );
+  }
+
+  if (!('nth_element' in gVars)) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, beginVal: JscppVal, nthVal: JscppVal, endVal: JscppVal, comp?: JscppVal) => {
+        const sliceInfo = resolveSliceForIterPair(rt, beginVal, endVal);
+        if (!sliceInfo || sliceInfo.start >= sliceInfo.end) return;
+        const { kind, start, end, reverseOrder, container } = sliceInfo;
+        void nthVal;
+        if (kind === 'string') {
+          const s = String((container.v as { __str?: string }).__str ?? '');
+          const isDesc =
+            Boolean(reverseOrder) ||
+            (comp?.t?.type === 'class' &&
+              comp.t.name === '__cf_comp_marker' &&
+              (comp.v as { __dir?: string }).__dir === 'desc');
+          const chars = s.slice(start, end).split('');
+          chars.sort((a, b) => (isDesc ? (b < a ? -1 : b > a ? 1 : 0) : a < b ? -1 : a > b ? 1 : 0));
+          (container.v as { __str: string }).__str = s.slice(0, start) + chars.join('') + s.slice(end);
+          return;
+        }
+        const arr =
+          kind === 'c_array'
+            ? (container.v as { target: JscppVal[] }).target
+            : (container.v as { __items: JscppVal[] }).__items;
+        const sub = arr.slice(start, end);
+        sub.sort(makeSortSliceFn(comp, Boolean(reverseOrder)));
+        for (let k = 0; k < sub.length; k++) {
+          arr[start + k] = sub[k];
+        }
+      },
+      'global',
+      'nth_element',
+      ['?'],
+      rt.voidTypeLiteral,
+    );
+  }
+
+  const makePermutationFn = (isPrev: boolean) =>
+    (_rt: JscppRt, _this: unknown, beginVal: JscppVal, endVal: JscppVal, comp?: JscppVal) => {
+      const sliceInfo = resolveSliceForIterPair(rt, beginVal, endVal);
+      if (!sliceInfo || sliceInfo.end - sliceInfo.start <= 1) {
+        return rt.val(rt.boolTypeLiteral, 0);
+      }
+      const { kind, start, end, container } = sliceInfo;
+      const reverseSlice = <T,>(items: T[], lo: number, hi: number) => {
+        let l = lo;
+        let r = hi - 1;
+        while (l < r) {
+          const tmp = items[l];
+          items[l] = items[r];
+          items[r] = tmp;
+          l++;
+          r--;
+        }
+      };
+      if (kind === 'string') {
+        const s = String((container.v as { __str?: string }).__str ?? '');
+        const chars = s.slice(start, end).split('');
+        let i = chars.length - 2;
+        while (i >= 0 && (isPrev ? chars[i] <= chars[i + 1] : chars[i] >= chars[i + 1])) i--;
+        if (i < 0) {
+          chars.reverse();
+          (container.v as { __str: string }).__str = s.slice(0, start) + chars.join('') + s.slice(end);
+          return rt.val(rt.boolTypeLiteral, 0);
+        }
+        let j = chars.length - 1;
+        while (isPrev ? chars[j] >= chars[i] : chars[j] <= chars[i]) j--;
+        const tmp = chars[i];
+        chars[i] = chars[j];
+        chars[j] = tmp;
+        reverseSlice(chars, i + 1, chars.length);
+        (container.v as { __str: string }).__str = s.slice(0, start) + chars.join('') + s.slice(end);
+        return rt.val(rt.boolTypeLiteral, 1);
+      }
+      const arr =
+        kind === 'c_array'
+          ? (container.v as { target: JscppVal[] }).target
+          : (container.v as { __items: JscppVal[] }).__items;
+      const cmp = makeSortSliceFn(comp, false);
+      let i = end - 2;
+      while (i >= start && (isPrev ? cmp(arr[i], arr[i + 1]) <= 0 : cmp(arr[i], arr[i + 1]) >= 0)) {
+        i--;
+      }
+      if (i < start) {
+        reverseSlice(arr, start, end);
+        return rt.val(rt.boolTypeLiteral, 0);
+      }
+      let j = end - 1;
+      while (isPrev ? cmp(arr[j], arr[i]) >= 0 : cmp(arr[j], arr[i]) <= 0) j--;
+      const tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+      reverseSlice(arr, i + 1, end);
+      return rt.val(rt.boolTypeLiteral, 1);
+    };
+
+  if (!('next_permutation' in gVars)) {
+    rt.regFunc(makePermutationFn(false), 'global', 'next_permutation', ['?'], rt.boolTypeLiteral);
+  }
+  if (!('prev_permutation' in gVars)) {
+    rt.regFunc(makePermutationFn(true), 'global', 'prev_permutation', ['?'], rt.boolTypeLiteral);
+  }
 }
 
 function loadCppStlRuntime(
@@ -4840,6 +5266,10 @@ function loadCppStlRuntime(
     }
     if (type?.type === 'class' && type.name === '__cf_auto' && initval?.t) {
       const kind = (initval.v as { __cfKind?: string } | undefined)?.__cfKind;
+      if (kind === 'iter' && initval.v && typeof initval.v === 'object') {
+        const clonedIter = this.val(initval.t, { ...initval.v, members: {} }, true);
+        return origDefVar.call(this, varname, clonedIter.t, clonedIter);
+      }
       const cloned =
         initval.t.type === 'class' && kind && kind !== 'iter' && kind !== 'sstream'
           ? deepCloneJscppVal(this, initval)
@@ -4848,6 +5278,10 @@ function loadCppStlRuntime(
     }
     if (varname !== '__cf_self' && type?.type === 'class' && initval && initval.t?.type === 'class') {
       const kind = (initval.v as { __cfKind?: string } | undefined)?.__cfKind;
+      if (kind === 'iter' && initval.v && typeof initval.v === 'object') {
+        const clonedIter = this.val(type, { ...initval.v, members: {} }, true);
+        return origDefVar.call(this, varname, type, clonedIter);
+      }
       if (kind && kind !== 'iter' && kind !== 'sstream') {
         return origDefVar.call(this, varname, type, deepCloneJscppVal(this, initval));
       }
@@ -5030,6 +5464,7 @@ function registerDynamicSpecs(
         registerSetSpec(rt, spec, iterType);
         break;
       case 'map':
+      case 'multimap':
       case 'unordered_map':
         registerMapSpec(rt, spec, iterType);
         break;
@@ -5786,7 +6221,10 @@ function consumeCppStlCanonicalType(raw: string): { display: string; rest: strin
   }
 
   const twoArgContainers: Array<[string, string]> = [
+    ['__cf_map_desc__', 'map'],
     ['__cf_map__', 'map'],
+    ['__cf_mmap_desc__', 'multimap'],
+    ['__cf_mmap__', 'multimap'],
     ['__cf_umap__', 'unordered_map'],
     ['__cf_pair__', 'pair'],
   ];
@@ -5889,7 +6327,7 @@ export function formatCppStlValue(
     const slice = items.slice(0, 24).map((x) => formatInner(x, depth + 1));
     return `[${slice.join(', ')}${items.length > 24 ? ', ...' : ''}]`;
   }
-  if (bag.__cfKind === 'map' || bag.__cfKind === 'unordered_map') {
+  if (bag.__cfKind === 'map' || bag.__cfKind === 'multimap' || bag.__cfKind === 'unordered_map') {
     const entries = Array.isArray(bag.__mapEntries) ? bag.__mapEntries : [];
     const slice = entries
       .slice(0, 16)

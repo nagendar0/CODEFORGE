@@ -1919,3 +1919,214 @@ int main() {
     expect(wsDiff.rows[0].status).toBe('whitespace');
   });
 });
+
+describe('Offline C++ STL Depth, Counterexample Shrinking, Checker Modes & Import/Export', () => {
+  it('supports real multimap duplicate keys, bounds, and single vs key erase', async () => {
+    const { executeInBrowserDirect } = await import('../src/utils/browserRuntime');
+    const code = `#include <iostream>
+#include <map>
+using namespace std;
+int main() {
+  multimap<int, int> mm;
+  mm.insert({2, 10});
+  mm.insert({1, 5});
+  mm.insert({2, 20});
+  mm.emplace(2, 30);
+  mm.insert({3, 40});
+  cout << mm.size() << " " << mm.count(2) << " ";
+  auto lo = mm.lower_bound(2);
+  auto hi = mm.upper_bound(2);
+  for (auto it = lo; it != hi; ++it) cout << it->second << ",";
+  mm.erase(lo);
+  cout << " " << mm.count(2) << " ";
+  int rem = mm.erase(2);
+  cout << rem << " " << mm.size() << "\\n";
+  return 0;
+}`;
+    const res = await executeInBrowserDirect({
+      jobId: 'test-multimap',
+      languageId: 'cpp',
+      code,
+      stdin: '',
+      timeoutMs: 3000,
+    });
+    expect(res.status, res.compileOutput || res.stderr || res.errorMessage || '').toBe('succeeded');
+    expect(res.stdout).toBe('5 3 10,20,30, 2 2 2\n');
+  });
+
+  it('supports __builtin_* bit helpers, permutations, stable/partial/nth sort, string find_*_of, and cout hex/oct/dec', async () => {
+    const { executeInBrowserDirect } = await import('../src/utils/browserRuntime');
+    const run = async (code: string) => {
+      const res = await executeInBrowserDirect({
+        jobId: `wave1-${Math.random().toString(36).slice(2, 8)}`,
+        languageId: 'cpp',
+        code,
+        stdin: '',
+        timeoutMs: 3000,
+      });
+      expect(res.status, res.compileOutput || res.stderr || res.errorMessage || '').toBe('succeeded');
+      return res.stdout;
+    };
+
+    expect(
+      await run(`#include <iostream>
+using namespace std;
+int main() {
+  long long big = (1LL << 40) | (1LL << 5) | 1LL;
+  cout << __builtin_popcount(13) << " "
+       << __builtin_popcountl(big) << " "
+       << __builtin_popcountll(big) << " "
+       << __builtin_clz(1) << " "
+       << __builtin_clzll(1LL << 40) << " "
+       << __builtin_ctz(8) << " "
+       << __builtin_ctzll(1LL << 40) << " "
+       << __builtin_parity(7) << " "
+       << __builtin_parityll(big) << "\\n";
+}`),
+    ).toBe('3 3 3 31 23 3 40 1 1\n');
+
+    expect(
+      await run(`#include <iostream>
+#include <vector>
+#include <algorithm>
+using namespace std;
+int main() {
+  vector<int> v = {1, 2, 3};
+  int cnt = 0;
+  do { cnt++; } while (next_permutation(v.begin(), v.end()));
+  cout << cnt << " ";
+  vector<int> p = {3, 2, 1};
+  prev_permutation(p.begin(), p.end());
+  for (int x : p) cout << x;
+  cout << " ";
+  vector<int> a = {5, 1, 4, 2, 3};
+  nth_element(a.begin(), a.begin() + 2, a.end());
+  cout << a[2] << " ";
+  vector<int> b = {9, 4, 7, 1, 3};
+  partial_sort(b.begin(), b.begin() + 3, b.end());
+  cout << b[0] << b[1] << b[2] << " ";
+  vector<int> c = {3, 1, 2, 1};
+  stable_sort(c.begin(), c.end());
+  for (int x : c) cout << x;
+  cout << "\\n";
+}`),
+    ).toBe('6 312 3 134 1123\n');
+
+    expect(
+      await run(`#include <iostream>
+#include <string>
+using namespace std;
+int main() {
+  string s = "   hello world   ";
+  cout << s.find_first_not_of(" ") << " "
+       << s.find_last_not_of(" ") << " "
+       << s.find_first_of("aeiou") << " "
+       << s.find_last_of("aeiou") << "\\n";
+}`),
+    ).toBe('3 13 4 10\n');
+
+    expect(
+      await run(`#include <iostream>
+using namespace std;
+int main() {
+  long long big = 0x123456789abcdef0LL;
+  cout << hex << 255 << " " << -1 << " " << big << " " << oct << 64 << " " << dec << 42 << "\\n";
+}`),
+    ).toBe('ff ffffffff 123456789abcdef0 100 42\n');
+  });
+
+  it('shrinks stress-test counterexamples to minimal failing inputs', async () => {
+    const { shrinkCounterexample } = await import('../src/utils/stressTest');
+    const { executeInBrowserDirect } = await import('../src/utils/browserRuntime');
+
+    const bruteCpp = `#include <iostream>
+using namespace std;
+int main() {
+  int n; cin >> n;
+  long long s = 0, x;
+  for (int i = 0; i < n; i++) { cin >> x; s += x; }
+  cout << s << "\\n";
+}`;
+    // Fails whenever any element is > 10 or array has > 1 element
+    const buggyCpp = `#include <iostream>
+using namespace std;
+int main() {
+  int n; cin >> n;
+  long long s = 0, x;
+  for (int i = 0; i < n - 1; i++) { cin >> x; s += x; }
+  cout << s << "\\n";
+}`;
+    const initialInput = '6\n5 8 3 9 4 7\n';
+    const shrinkRes = await shrinkCounterexample({
+      counterexample: {
+        iteration: 1,
+        seed: 1,
+        verdict: 'WA',
+        input: initialInput,
+        expectedOutput: '36\n',
+        actualOutput: '29\n',
+        targetDurationMs: 1,
+        bruteDurationMs: 1,
+      },
+      preset: 'array',
+      targetLanguageId: 'cpp',
+      targetCode: buggyCpp,
+      bruteLanguageId: 'cpp',
+      bruteCode: bruteCpp,
+      timeoutMs: 3000,
+      ignoreWhitespace: true,
+      executeProgram: executeInBrowserDirect,
+    });
+
+    expect(shrinkRes.shrunk).toBe(true);
+    expect(shrinkRes.shrunkBytes).toBeLessThan(shrinkRes.originalBytes);
+    expect(shrinkRes.counterexample.verdict).toBe('WA');
+    expect(shrinkRes.counterexample.input.trim().split('\n')[0]).toBe('1');
+  });
+
+  it('supports exact, token, float_1e6, and float_1e9 checker modes and test case import/export', async () => {
+    const {
+      buildOutputDiff,
+      doesOutputMatchExpected,
+      parseImportedTestCases,
+      serializeTestCasesJson,
+    } = await import('../src/utils/testCases');
+
+    expect(doesOutputMatchExpected('1 2\n3\n', '1\n2   3', 'exact')).toBe(false);
+    expect(doesOutputMatchExpected('1 2\n3\n', '1\n2   3', 'token')).toBe(true);
+    expect(doesOutputMatchExpected('3.141592\n', '3.1415926\n', 'float_1e6')).toBe(true);
+    expect(doesOutputMatchExpected('3.141592\n', '3.1415926\n', 'float_1e9')).toBe(false);
+    expect(doesOutputMatchExpected('1000000.001\n', '1000000.0015\n', 'float_1e9')).toBe(true);
+
+    const tokenDiff = buildOutputDiff('1 2 3', '1 9 3', 'token');
+    expect(tokenDiff.mismatchCount).toBe(1);
+    expect(tokenDiff.firstDiffLine).toBe(2);
+    expect(tokenDiff.rows.map((r) => r.status)).toEqual(['match', 'changed', 'match']);
+
+    const floatDiff = buildOutputDiff('1.0 2.0', '1.0000004 2.00001', 'float_1e6');
+    expect(floatDiff.mismatchCount).toBe(1);
+    expect(floatDiff.firstDiffLine).toBe(2);
+
+    const exported = serializeTestCasesJson([
+      { id: '1', name: 'Sample 1', stdin: '3\n1 2 3\n', expectedOutput: '6\n' },
+    ]);
+    const fromJson = parseImportedTestCases(exported);
+    expect(fromJson).toHaveLength(1);
+    expect(fromJson[0].name).toBe('Sample 1');
+    expect(fromJson[0].stdin).toBe('3\n1 2 3\n');
+
+    const fromBlocks = parseImportedTestCases(
+      'Sample Input 1:\n2 3\nSample Output 1:\n5\n\nSample Input 2:\n10 20\nSample Output 2:\n30\n',
+    );
+    expect(fromBlocks).toHaveLength(2);
+    expect(fromBlocks[0].stdin).toBe('2 3\n');
+    expect(fromBlocks[0].expectedOutput).toBe('5\n');
+    expect(fromBlocks[1].expectedOutput).toBe('30\n');
+
+    const fromSep = parseImportedTestCases('4 5\n---\n9\n---\n7 8\n---\n15');
+    expect(fromSep).toHaveLength(2);
+    expect(fromSep[1].stdin).toBe('7 8\n');
+    expect(fromSep[1].expectedOutput).toBe('15\n');
+  });
+});
+
