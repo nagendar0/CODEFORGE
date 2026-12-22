@@ -518,6 +518,16 @@ export const SettingsModal = memo(function SettingsModal({
                   />
                   <span>Autosave Active Buffer & Open Snippet</span>
                 </label>
+
+                <label className="flex items-center gap-2 text-xs text-[var(--cf-text-primary)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.vimMode)}
+                    onChange={(e) => setDraft({ ...draft, vimMode: e.target.checked })}
+                    className="rounded border-[var(--cf-border)]"
+                  />
+                  <span>Enable Vim Keybindings (Normal / Insert / Visual / :)</span>
+                </label>
               </div>
 
               <div className="p-4 rounded-md border border-[var(--cf-border)] bg-[var(--cf-bg-app)] space-y-3">

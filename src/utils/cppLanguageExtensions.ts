@@ -957,13 +957,40 @@ export function extractAndLowerUserStructs(
               }
 
               // Pass B: lower methods & constructors
+              const isLocalTypeTok = (txt: string) =>
+                txt === 'int' ||
+                txt === 'long' ||
+                txt === 'short' ||
+                txt === 'char' ||
+                txt === 'bool' ||
+                txt === 'float' ||
+                txt === 'double' ||
+                txt === 'signed' ||
+                txt === 'unsigned' ||
+                txt === 'auto' ||
+                txt === 'const' ||
+                txt.startsWith('__cf_');
+
               const rewriteMemberRefs = (
                 srcToks: CppToken[],
                 shadowedParams: Set<string>,
               ): CppToken[] => {
                 const res: CppToken[] = [];
+                const shadowStack: Array<Set<string>> = [new Set(shadowedParams)];
+                const isShadowed = (name: string) =>
+                  shadowStack.some((s) => s.has(name));
                 for (let mb = 0; mb < srcToks.length; mb++) {
                   const mt = srcToks[mb];
+                  if (mt.text === '{') {
+                    shadowStack.push(new Set());
+                    res.push(mt);
+                    continue;
+                  }
+                  if (mt.text === '}') {
+                    if (shadowStack.length > 1) shadowStack.pop();
+                    res.push(mt);
+                    continue;
+                  }
                   if (
                     mt.kind === 'ident' &&
                     mt.text === 'this' &&
@@ -974,10 +1001,19 @@ export function extractAndLowerUserStructs(
                     mb = nextCodeIdx(srcToks, mb + 1);
                     continue;
                   }
-                  if (mt.kind === 'ident' && fieldNames.has(mt.text) && !shadowedParams.has(mt.text)) {
+                  if (mt.kind === 'ident' && fieldNames.has(mt.text)) {
                     const prev = prevCodeIdx(srcToks, mb - 1);
                     const prevTxt = prev >= 0 ? srcToks[prev].text : '';
-                    if (prevTxt !== '.' && prevTxt !== '->') {
+                    if (prevTxt === '.' || prevTxt === '->') {
+                      res.push(mt);
+                      continue;
+                    }
+                    if (isLocalTypeTok(prevTxt)) {
+                      shadowStack[shadowStack.length - 1].add(mt.text);
+                      res.push(mt);
+                      continue;
+                    }
+                    if (!isShadowed(mt.text)) {
                       res.push({ kind: 'ident', text: '__cf_self' });
                       res.push({ kind: 'punct', text: '.' });
                       res.push(mt);
@@ -1400,6 +1436,74 @@ export function normalizeLambdas(tokens: CppToken[]): CppToken[] {
 
   const inferLambdaReturnType = (bodyTokens: CppToken[]): string => {
     let hasReturnExpr = false;
+    const isBoolOp = (txt: string) =>
+      txt === '<' ||
+      txt === '>' ||
+      txt === '<=' ||
+      txt === '>=' ||
+      txt === '==' ||
+      txt === '!=' ||
+      txt === '&&' ||
+      txt === '||' ||
+      txt === 'true' ||
+      txt === 'false';
+
+    const inferExprType = (expr: CppToken[]): string => {
+      const code = expr.filter((e) => !isTrivia(e));
+      if (code.length === 0) return 'int';
+      // Check for top-level ternary `cond ? thenExpr : elseExpr` and infer from branches
+      let pDepth = 0;
+      let bDepth = 0;
+      let qIdx = -1;
+      for (let k = 0; k < code.length; k++) {
+        const tok = code[k];
+        if (tok.text === '(') pDepth++;
+        else if (tok.text === ')') pDepth = Math.max(0, pDepth - 1);
+        else if (tok.text === '[') bDepth++;
+        else if (tok.text === ']') bDepth = Math.max(0, bDepth - 1);
+        else if (pDepth === 0 && bDepth === 0 && tok.text === '?') {
+          qIdx = k;
+          break;
+        }
+      }
+      if (qIdx !== -1) {
+        let qDepth = 0;
+        pDepth = 0;
+        bDepth = 0;
+        let colonIdx = -1;
+        for (let k = qIdx + 1; k < code.length; k++) {
+          const tok = code[k];
+          if (tok.text === '(') pDepth++;
+          else if (tok.text === ')') pDepth = Math.max(0, pDepth - 1);
+          else if (tok.text === '[') bDepth++;
+          else if (tok.text === ']') bDepth = Math.max(0, bDepth - 1);
+          else if (pDepth === 0 && bDepth === 0) {
+            if (tok.text === '?') qDepth++;
+            else if (tok.text === ':') {
+              if (qDepth === 0) {
+                colonIdx = k;
+                break;
+              }
+              qDepth--;
+            }
+          }
+        }
+        if (colonIdx !== -1) {
+          const tType = inferExprType(code.slice(qIdx + 1, colonIdx));
+          const fType = inferExprType(code.slice(colonIdx + 1));
+          if (tType === '__cf_string' || fType === '__cf_string') return '__cf_string';
+          if (tType === 'double' || fType === 'double') return 'double';
+          if (tType === 'bool' && fType === 'bool') return 'bool';
+          return 'int';
+        }
+      }
+
+      if (code.some((e) => e.kind === 'str')) return '__cf_string';
+      if (code.some((e) => isBoolOp(e.text))) return 'bool';
+      if (code.some((e) => e.kind === 'num' && e.text.includes('.'))) return 'double';
+      return 'int';
+    };
+
     for (let i = 0; i < bodyTokens.length; i++) {
       if (bodyTokens[i].kind === 'ident' && bodyTokens[i].text === 'return') {
         const next = nextCodeIdx(bodyTokens, i + 1);
@@ -1407,26 +1511,8 @@ export function normalizeLambdas(tokens: CppToken[]): CppToken[] {
         hasReturnExpr = true;
         let end = next;
         while (end < bodyTokens.length && bodyTokens[end].text !== ';') end++;
-        const expr = bodyTokens.slice(next, end);
-        if (
-          expr.some(
-            (e) =>
-              e.text === '<' ||
-              e.text === '>' ||
-              e.text === '<=' ||
-              e.text === '>=' ||
-              e.text === '==' ||
-              e.text === '!=' ||
-              e.text === '&&' ||
-              e.text === '||' ||
-              e.text === 'true' ||
-              e.text === 'false',
-          )
-        ) {
-          return 'bool';
-        }
-        if (expr.some((e) => e.kind === 'str')) return '__cf_string';
-        if (expr.some((e) => e.kind === 'num' && e.text.includes('.'))) return 'double';
+        const inferred = inferExprType(bodyTokens.slice(next, end));
+        if (inferred !== 'int') return inferred;
       }
     }
     return hasReturnExpr ? 'int' : 'void';
@@ -1885,8 +1971,31 @@ export function normalizeStructuredBindings(tokens: CppToken[], specs: Map<strin
                 .filter((x): x is string => Boolean(x));
               const exprTokens = inner.slice(colonIdx + 1);
               const bodyStart = nextCodeIdx(tokens, closeP + 1);
-              if (names.length > 0 && bodyStart < tokens.length && tokens[bodyStart].text === '{') {
-                const bodyEnd = findMatchingDelim(tokens, bodyStart, '{', '}');
+              if (names.length > 0 && bodyStart < tokens.length) {
+                const isBraced = tokens[bodyStart].text === '{';
+                const findStmtEnd = (start: number): number => {
+                  let k = start;
+                  let pd = 0;
+                  let bd = 0;
+                  while (k < tokens.length) {
+                    const tk = tokens[k];
+                    if (tk.text === '(') pd++;
+                    else if (tk.text === ')') pd = Math.max(0, pd - 1);
+                    else if (tk.text === '[') bd++;
+                    else if (tk.text === ']') bd = Math.max(0, bd - 1);
+                    else if (tk.text === '{' && pd === 0 && bd === 0) {
+                      const close = findMatchingDelim(tokens, k, '{', '}');
+                      return close === -1 ? tokens.length - 1 : close;
+                    } else if (tk.text === ';' && pd === 0 && bd === 0) {
+                      return k;
+                    }
+                    k++;
+                  }
+                  return tokens.length - 1;
+                };
+                const bodyEnd = isBraced
+                  ? findMatchingDelim(tokens, bodyStart, '{', '}')
+                  : findStmtEnd(bodyStart);
                 if (bodyEnd !== -1) {
                   const id = sbCounter++;
                   const tmpVar = `__cf_sb${id}`;
@@ -1894,7 +2003,7 @@ export function normalizeStructuredBindings(tokens: CppToken[], specs: Map<strin
                   const nlHdr = preserveNewlines(tokens, i, bodyStart);
                   out.push({ kind: 'ident', text: 'for' });
                   out.push({ kind: 'punct', text: '(' });
-                  out.push({ kind: 'ident', text: '__cf_auto' });
+                  out.push({ kind: 'ident', text: bindType });
                   out.push({ kind: 'ws', text: ' ' });
                   out.push({ kind: 'ident', text: tmpVar });
                   out.push({ kind: 'punct', text: ':' });
@@ -1916,7 +2025,12 @@ export function normalizeStructuredBindings(tokens: CppToken[], specs: Map<strin
                     out.push({ kind: 'punct', text: ';' });
                     out.push({ kind: 'ws', text: ' ' });
                   }
-                  out.push(...normalizeStructuredBindings(tokens.slice(bodyStart + 1, bodyEnd + 1), specs));
+                  if (isBraced) {
+                    out.push(...normalizeStructuredBindings(tokens.slice(bodyStart + 1, bodyEnd + 1), specs));
+                  } else {
+                    out.push(...normalizeStructuredBindings(tokens.slice(bodyStart, bodyEnd + 1), specs));
+                    out.push({ kind: 'punct', text: '}' });
+                  }
                   i = bodyEnd + 1;
                   continue;
                 }
@@ -2020,7 +2134,7 @@ export function normalizeLongLongLiterals(tokens: CppToken[]): CppToken[] {
   return out;
 }
 
-export function normalizeBraceCallArgs(tokens: CppToken[]): CppToken[] {
+export function normalizeBraceCallArgs(tokens: CppToken[], inInitList = false): CppToken[] {
   const out: CppToken[] = [];
   let i = 0;
   let parenDepth = 0;
@@ -2031,15 +2145,15 @@ export function normalizeBraceCallArgs(tokens: CppToken[]): CppToken[] {
       parenDepth++;
     } else if (t.text === ')') {
       parenDepth = Math.max(0, parenDepth - 1);
-    } else if (t.text === '{' && parenDepth > 0) {
+    } else if (t.text === '{' && (parenDepth > 0 || inInitList)) {
       const prev = prevCodeIdx(tokens, i - 1);
       const prevTxt = prev >= 0 ? tokens[prev].text : '';
-      if (prevTxt === '(' || prevTxt === ',') {
+      if (prevTxt === '(' || prevTxt === ',' || (inInitList && prev < 0)) {
         const closeB = findMatchingDelim(tokens, i, '{', '}');
         if (closeB !== -1) {
           const innerRaw = tokens.slice(i + 1, closeB);
           if (!innerRaw.some((x) => x.text === ';')) {
-            const inner = normalizeBraceCallArgs(innerRaw);
+            const inner = normalizeBraceCallArgs(innerRaw, true);
             const nl = preserveNewlines(tokens, i, closeB);
             out.push({ kind: 'ident', text: '__cf_init_list' });
             out.push({ kind: 'punct', text: '(' });
@@ -2158,7 +2272,39 @@ export function normalizeMultiDimArrayInits(tokens: CppToken[]): CppToken[] {
               const isZeroOrEmpty =
                 codeInner.length === 0 ||
                 (codeInner.length === 1 && codeInner[0].kind === 'num' && codeInner[0].text === '0');
-              if (dimsToks.length >= 3 || isZeroOrEmpty) {
+              const constDims = dimsToks.map((dt) => {
+                const c = dt.filter((x) => !isTrivia(x));
+                return c.length === 3 && c[1].kind === 'num' ? Number.parseInt(c[1].text, 10) : NaN;
+              });
+              const hasConstDims = constDims.every((d) => Number.isFinite(d) && d > 0);
+              const collapsedInner = inner.map((x) =>
+                x.kind === 'ws' && x.text.includes('\n')
+                  ? { kind: 'ws' as const, text: ' ' }
+                  : x,
+              );
+              const topGroups = splitTopLevelCommas(collapsedInner).filter((g) =>
+                g.some((x) => !isTrivia(x)),
+              );
+              const is2DFlat =
+                dimsToks.length === 2 &&
+                hasConstDims &&
+                !collapsedInner.some((x) => x.text === '{');
+              const is2DPartial =
+                dimsToks.length === 2 &&
+                hasConstDims &&
+                !is2DFlat &&
+                (topGroups.length < constDims[0] ||
+                  topGroups.some((g) => {
+                    const fi = nextCodeIdx(g, 0);
+                    if (fi >= g.length || g[fi].text !== '{') return true;
+                    const cl = findMatchingDelim(g, fi, '{', '}');
+                    if (cl === -1) return false;
+                    const sub = splitTopLevelCommas(g.slice(fi + 1, cl)).filter((sg) =>
+                      sg.some((x) => !isTrivia(x)),
+                    );
+                    return sub.length < constDims[1];
+                  }));
+              if (dimsToks.length >= 3 || isZeroOrEmpty || is2DFlat || is2DPartial) {
                 const nl = preserveNewlines(tokens, i, semiIdx);
                 out.push(t);
                 for (const dt of dimsToks) out.push(...dt);
@@ -2172,12 +2318,29 @@ export function normalizeMultiDimArrayInits(tokens: CppToken[]): CppToken[] {
                   { kind: 'punct', text: ';' },
                 );
                 if (!isZeroOrEmpty) {
-                  const collapsedInner = inner.map((x) =>
-                    x.kind === 'ws' && x.text.includes('\n')
-                      ? { kind: 'ws' as const, text: ' ' }
-                      : x,
-                  );
-                  emitInitAssignments(t.text, collapsedInner, dimsToks.length, [], out);
+                  if (is2DFlat) {
+                    const cols = constDims[1];
+                    const rows = constDims[0];
+                    for (let idx = 0; idx < topGroups.length && idx < rows * cols; idx++) {
+                      const r = Math.floor(idx / cols);
+                      const c = idx % cols;
+                      out.push(
+                        { kind: 'ws', text: ' ' },
+                        { kind: 'ident', text: t.text },
+                        { kind: 'punct', text: '[' },
+                        { kind: 'num', text: String(r) },
+                        { kind: 'punct', text: ']' },
+                        { kind: 'punct', text: '[' },
+                        { kind: 'num', text: String(c) },
+                        { kind: 'punct', text: ']' },
+                        { kind: 'op', text: '=' },
+                        ...topGroups[idx],
+                        { kind: 'punct', text: ';' },
+                      );
+                    }
+                  } else {
+                    emitInitAssignments(t.text, collapsedInner, dimsToks.length, [], out);
+                  }
                 }
                 if (nl) out.push({ kind: 'ws', text: nl });
                 i = semiIdx + 1;

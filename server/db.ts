@@ -20,6 +20,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   tabSize: 4,
   wordWrap: false,
   autosave: false,
+  vimMode: false,
   defaultLanguage: 'cpp',
   defaultTimeoutMs: 10000,
   customPaths: {},

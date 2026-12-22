@@ -19,6 +19,7 @@ import {
   type JscppType,
   type JscppVal,
   patch64BitLongLongRuntime,
+  patchCoreNumericRuntime,
   registerAddressOfOperator,
   registerBitsetSpec,
   registerExtensionGlobals,
@@ -478,15 +479,23 @@ function registerContainerSpec(
 
   if (c === 'set' || c === 'unordered_set' || c === 'multiset') {
     const elem = args[0] ?? { canonical: 'int', display: 'int' };
+    const isDesc =
+      c !== 'unordered_set' &&
+      args.slice(1).some((a) => a.canonical.includes('__cf_greater') || a.display.includes('greater'));
     const prefix =
-      c === 'set' ? '__cf_set__' : c === 'unordered_set' ? '__cf_uset__' : '__cf_mset__';
+      c === 'set'
+        ? isDesc ? '__cf_set_desc__' : '__cf_set__'
+        : c === 'unordered_set'
+          ? '__cf_uset__'
+          : isDesc ? '__cf_mset_desc__' : '__cf_mset__';
     const canonical = `${prefix}${sanitizeTypeTag(elem.canonical)}`;
-    const display = `${c}<${elem.display}>`;
+    const display = isDesc ? `${c}<${elem.display}, greater<${elem.display}>>` : `${c}<${elem.display}>`;
     ensureBuiltinSpec(specs, canonical, {
       canonicalName: canonical,
       displayName: display,
       kind: c,
       elemType: elem.canonical,
+      minHeap: isDesc,
     });
     return { canonical, display };
   }
@@ -534,15 +543,22 @@ function registerContainerSpec(
   if (c === 'map' || c === 'unordered_map') {
     const key = args[0] ?? { canonical: 'int', display: 'int' };
     const val = args[1] ?? { canonical: 'int', display: 'int' };
-    const prefix = c === 'map' ? '__cf_map__' : '__cf_umap__';
+    const isDesc =
+      c === 'map' &&
+      args.slice(2).some((a) => a.canonical.includes('__cf_greater') || a.display.includes('greater'));
+    const prefix =
+      c === 'map' ? (isDesc ? '__cf_map_desc__' : '__cf_map__') : '__cf_umap__';
     const canonical = `${prefix}${sanitizeTypeTag(key.canonical)}__${sanitizeTypeTag(val.canonical)}`;
-    const display = `${c}<${key.display}, ${val.display}>`;
+    const display = isDesc
+      ? `${c}<${key.display}, ${val.display}, greater<${key.display}>>`
+      : `${c}<${key.display}, ${val.display}>`;
     ensureBuiltinSpec(specs, canonical, {
       canonicalName: canonical,
       displayName: display,
       kind: c,
       keyType: key.canonical,
       valType: val.canonical,
+      minHeap: isDesc,
     });
     return { canonical, display };
   }
@@ -1668,7 +1684,11 @@ function normalizeRangeBasedFor(tokens: Token[], counter = { n: 0 }): Token[] {
             const idxVar = `__cf_i${id}`;
             const rawSlice = tokens.slice(openP + 1, colonIdx);
             const hasConst = rawSlice.some((dt) => dt.kind === 'ident' && dt.text === 'const');
-            const hasRef = rawSlice.some((dt) => dt.kind === 'op' && dt.text === '&');
+            const hasRef = rawSlice.some(
+              (dt) =>
+                (dt.kind === 'op' && dt.text === '&') ||
+                (dt.kind === 'ident' && dt.text === '__cf_ref'),
+            );
             const rawDeclNonRef = rawSlice.filter((dt) => {
               if (dt.kind === 'ident' && dt.text === 'const') return false;
               if (dt.kind === 'op' && dt.text === '&') return false;
@@ -1693,7 +1713,7 @@ function normalizeRangeBasedFor(tokens: Token[], counter = { n: 0 }): Token[] {
                 );
                 out.push({ kind: 'punct', text: '{' });
                 out.push({ kind: 'ws', text: ' ' });
-                out.push({ kind: 'ident', text: '__cf_auto' });
+                out.push({ kind: 'ident', text: hasRef && !hasConst ? '__cf_ref' : '__cf_auto' });
                 out.push({ kind: 'ws', text: ' ' });
                 out.push({ kind: 'ident', text: rangeVar });
                 out.push({ kind: 'op', text: '=' });
@@ -1749,7 +1769,7 @@ function normalizeRangeBasedFor(tokens: Token[], counter = { n: 0 }): Token[] {
               );
               out.push({ kind: 'punct', text: '{' });
               out.push({ kind: 'ws', text: ' ' });
-              out.push({ kind: 'ident', text: '__cf_auto' });
+              out.push({ kind: 'ident', text: hasRef && !hasConst ? '__cf_ref' : '__cf_auto' });
               out.push({ kind: 'ws', text: ' ' });
               out.push({ kind: 'ident', text: rangeVar });
               out.push({ kind: 'op', text: '=' });
@@ -1844,12 +1864,45 @@ export function preprocessCppWithStl(code: string): PreprocessedCppResult {
   tokens = normalizeRangeBasedFor(tokens);
   tokens = normalizeLongLongLiterals(tokens);
 
+  // Escape comma followed by whitespace inside string literals as `\x2c` so JSCPP's
+  // built-in preprocessor doesn't split string literals at `,` and strip spaces (e.g. `printf("a, b")`).
+  tokens = tokens.map((tok) => {
+    if (tok.kind === 'str' && /,\s/.test(tok.text)) {
+      return { ...tok, text: tok.text.replace(/,(\s)/g, '\\x2c$1') };
+    }
+    return tok;
+  });
+
   if (tokens.some((t) => t.kind === 'ident' && t.text === '__cf_auto')) {
     ensureBuiltinSpec(specs, '__cf_auto', {
       canonicalName: '__cf_auto',
       displayName: 'auto',
       kind: 'auto',
     });
+  }
+
+  // C++ standard [basic.start.main]/5: falling off the end of `int main()` implicitly returns 0.
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === 'ident' && t.text === 'main') {
+      const prev = prevCodeIdx(tokens, i - 1);
+      if (prev >= 0 && tokens[prev].kind === 'ident' && tokens[prev].text === 'int') {
+        const openP = nextCodeIdx(tokens, i + 1);
+        if (openP < tokens.length && tokens[openP].text === '(') {
+          const closeP = findMatchingDelim(tokens, openP, '(', ')');
+          if (closeP !== -1) {
+            const openB = nextCodeIdx(tokens, closeP + 1);
+            if (openB < tokens.length && tokens[openB].text === '{') {
+              const closeB = findMatchingDelim(tokens, openB, '{', '}');
+              if (closeB !== -1) {
+                tokens.splice(closeB, 0, { kind: 'ws', text: ' ' }, { kind: 'ident', text: 'return' }, { kind: 'ws', text: ' ' }, { kind: 'num', text: '0' }, { kind: 'punct', text: ';' });
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
   }
 
   return {
@@ -1920,6 +1973,8 @@ function coerceToType(rt: JscppRt, targetType: JscppType, raw: JscppVal): JscppV
     };
     const items = Array.isArray(bag?.__items) ? bag.__items : [];
 
+    const isInitList = bag?.__cfKind === 'init_list' || raw.t.name === '__cf_init_list';
+
     if (targetType.name?.startsWith('__cf_pair__')) {
       const dst = rt.defaultValue(targetType, true);
       const dm = (dst.v as { members: Record<string, JscppVal> }).members;
@@ -1928,14 +1983,14 @@ function coerceToType(rt: JscppRt, targetType: JscppType, raw: JscppVal): JscppV
         dm.second = coerceToType(rt, dm.second.t, bag.members.second);
         return dst;
       }
-      if (bag?.__cfKind === 'init_list') {
+      if (isInitList) {
         if (items[0]) dm.first = coerceToType(rt, dm.first.t, items[0]);
         if (items[1]) dm.second = coerceToType(rt, dm.second.t, items[1]);
         return dst;
       }
     }
 
-    if (targetType.name?.startsWith('__cf_tuple__') && (bag?.__cfKind === 'tuple' || bag?.__cfKind === 'init_list')) {
+    if (targetType.name?.startsWith('__cf_tuple__') && (bag?.__cfKind === 'tuple' || isInitList)) {
       const dst = rt.defaultValue(targetType, true);
       const dstItems = (dst.v as { __items?: JscppVal[] }).__items ?? [];
       const dstTypes = (dst.v as { __elemTypes?: string[] }).__elemTypes ?? [];
@@ -1945,11 +2000,19 @@ function coerceToType(rt: JscppRt, targetType: JscppType, raw: JscppVal): JscppV
       return dst;
     }
 
-    if (bag?.__cfKind === 'init_list') {
-      const makeListFn = rt.scope[0]?.variables[`__cf_make_list__${targetType.name ?? ''}`];
+    if (isInitList) {
+      const fnName = `__cf_make_list__${targetType.name ?? ''}`;
+      const makeListFn = rt.scope[0]?.variables[fnName];
       const fnTarget = (makeListFn?.v as { target?: (...a: unknown[]) => JscppVal } | undefined)?.target;
       if (typeof fnTarget === 'function') {
         return fnTarget(rt, null, ...items);
+      }
+      const gHandlers = rt.types['global']?.handlers;
+      if (gHandlers && fnName in gHandlers) {
+        const compat = rt.getCompatibleFunc('global', fnName, items);
+        if (typeof compat === 'function') {
+          return compat(rt, null, ...items) as JscppVal;
+        }
       }
     }
   }
@@ -2027,6 +2090,18 @@ function deepCloneJscppVal(rt: JscppRt, val: JscppVal): JscppVal {
         cb.members[mk] = deepCloneJscppVal(rt, mv);
       }
       return cloned;
+    }
+    if (bag.__cfKind === 'init_list' && Array.isArray(bag.__items)) {
+      const items = bag.__items as JscppVal[];
+      return rt.val(
+        val.t,
+        {
+          __cfKind: 'init_list',
+          __items: items.map((item) => deepCloneJscppVal(rt, item)),
+          members: {},
+        },
+        false,
+      );
     }
   }
   return rt.clone(val, false);
@@ -2668,9 +2743,99 @@ function registerStringClass(rt: JscppRt, iterType: JscppType): JscppType {
     };
   }
 
-  // Patch cin / cout for std::string + cerr/clog
+  // Patch cin / cout for std::string + cerr/clog + boolalpha + default double precision + cin ! / bool / 0.0
   const coutVar = rt.scope[0]?.variables['cout'];
   if (coutVar) {
+    const coutSig = rt.getTypeSignature(coutVar.t);
+    const coutHandlers = rt.types[coutSig]?.handlers;
+    const origOutShift = coutHandlers?.['o(<<)']?.default;
+    if (coutHandlers && origOutShift) {
+      const formatDefaultFloat = (num: number): string => {
+        if (!Number.isFinite(num)) {
+          if (Number.isNaN(num)) return 'nan';
+          return num < 0 ? '-inf' : 'inf';
+        }
+        if (Object.is(num, -0)) return '-0';
+        if (num === 0) return '0';
+        const abs = Math.abs(num);
+        if (abs >= 1e6 || abs < 1e-4) {
+          return num.toExponential(5).replace(/\.?0+e/, 'e').replace(/e([+-])(\d)$/, 'e$10$2');
+        }
+        const s = num.toPrecision(6);
+        return s.includes('.') ? s.replace(/\.?0+$/, '') : s;
+      };
+      coutHandlers['o(<<)'].default = (_rt: JscppRt, _cout: JscppVal, t: JscppVal) => {
+        const manips = (_cout as { manipulators?: { active?: Record<string, unknown>; config?: Record<string, unknown>; use?: (o: JscppVal) => JscppVal } }).manipulators;
+        if (t?.t && rt.isPrimitiveType(t.t) && rt.isBoolType(t.t) && manips?.config?.boolalpha) {
+          const text = t.v ? 'true' : 'false';
+          const outVal = rt.makeCharArrayFromString(text);
+          return origOutShift(_rt, _cout, outVal);
+        }
+        if (
+          t?.t &&
+          rt.isPrimitiveType(t.t) &&
+          rt.isFloatType(t.t) &&
+          !manips?.active?.fixed &&
+          manips?.active?.setprecision == null
+        ) {
+          const outVal = rt.makeCharArrayFromString(formatDefaultFloat(Number(t.v)));
+          return origOutShift(_rt, _cout, outVal);
+        }
+        return origOutShift(_rt, _cout, t);
+      };
+    }
+
+    // Register boolalpha / noboolalpha manipulators even when `<iomanip>` is not included
+    const ensureBoolManipState = (_cout: JscppVal) => {
+      const coutAny = _cout as {
+        manipulators?: {
+          config: Record<string, unknown>;
+          active: Record<string, unknown>;
+          use: (o: JscppVal) => JscppVal;
+        };
+      };
+      if (!coutAny.manipulators) {
+        coutAny.manipulators = {
+          config: {},
+          active: {},
+          use: (o: JscppVal) => o,
+        };
+      }
+      return coutAny.manipulators;
+    };
+    const boolManipType: JscppType = '[iomanipulator]' in rt.types
+      ? { type: 'class', name: 'iomanipulator' }
+      : rt.newClass('__cf_bool_manip', []);
+    if (!('[iomanipulator]' in rt.types)) {
+      rt.types[rt.getTypeSignature(boolManipType)].father = 'object';
+      rt.regOperator(
+        (_rt: JscppRt, _cout: JscppVal, m: JscppVal) => {
+          const manips = ensureBoolManipState(_cout);
+          const fn = (m.v as { f?: (cfg: Record<string, unknown>) => void })?.f;
+          if (fn) fn(manips.config);
+          return _cout;
+        },
+        coutVar.t,
+        '<<',
+        [boolManipType],
+        coutVar.t,
+      );
+    }
+    if (!rt.scope[0].variables['boolalpha']) {
+      rt.scope[0].variables['boolalpha'] = {
+        t: boolManipType,
+        v: { name: 'boolalpha', f(cfg: Record<string, unknown>) { cfg.boolalpha = true; } },
+        left: false,
+      };
+    }
+    if (!rt.scope[0].variables['noboolalpha']) {
+      rt.scope[0].variables['noboolalpha'] = {
+        t: boolManipType,
+        v: { name: 'boolalpha', f(cfg: Record<string, unknown>) { cfg.boolalpha = false; } },
+        left: false,
+      };
+    }
+
     rt.regOperator(
       (_rt: JscppRt, _cout: JscppVal, s: JscppVal) => {
         (_cout.v as { ostream: { write: (x: string) => void } }).ostream.write(
@@ -2693,6 +2858,63 @@ function registerStringClass(rt: JscppRt, iterType: JscppType): JscppType {
 
   const cinVar = rt.scope[0]?.variables['cin'];
   if (cinVar) {
+    // Support `!(cin >> x)` / `!cin`
+    regOpAny(rt, cinVar.t, '!', (_rt: JscppRt, _cin: JscppVal) => {
+      const cinState = _cin.v as { failbit?: boolean };
+      return rt.val(rt.boolTypeLiteral, cinState.failbit ? 1 : 0);
+    });
+
+    // Fix JSCPP istream `>>` bugs for bool (`1`/`0`), float/double (`0`), and non-numeric failbit
+    const cinSig = rt.getTypeSignature(cinVar.t);
+    const cinHandlers = rt.types[cinSig]?.handlers;
+    const origInShift = cinHandlers?.['o(>>)']?.default;
+    if (cinHandlers && origInShift) {
+      cinHandlers['o(>>)'].default = (_rt: JscppRt, _cin: JscppVal, t: JscppVal) => {
+        const cinState = _cin.v as { buf: string; eofbit?: boolean; failbit?: boolean };
+        if (!t?.left) {
+          return origInShift(_rt, _cin, t);
+        }
+        if (t.t && rt.isPrimitiveType(t.t)) {
+          const b = (cinState.buf ?? '').replace(/^\s*/, '');
+          cinState.eofbit = b.length === 0;
+          if (t.t.name === 'bool') {
+            const m = /^(true|false|1|0)/i.exec(b);
+            if (!m) {
+              cinState.failbit = true;
+              return _cin;
+            }
+            cinState.failbit = false;
+            t.v = m[0] === '1' || m[0].toLowerCase() === 'true' ? 1 : 0;
+            cinState.buf = b.slice(m[0].length);
+            return _cin;
+          }
+          if (rt.isFloatType(t.t)) {
+            const m = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/.exec(b);
+            if (!m) {
+              cinState.failbit = true;
+              return _cin;
+            }
+            cinState.failbit = false;
+            t.v = Number.parseFloat(m[0]);
+            cinState.buf = b.slice(m[0].length);
+            return _cin;
+          }
+          if (rt.isIntegerType(t.t) && !rt.isCharType(t.t)) {
+            const m = /^[-+]?\d+/.exec(b);
+            if (!m) {
+              cinState.failbit = true;
+              return _cin;
+            }
+            cinState.failbit = false;
+            t.v = rt.val(t.t, Number.parseInt(m[0], 10)).v;
+            cinState.buf = b.slice(m[0].length);
+            return _cin;
+          }
+        }
+        return origInShift(_rt, _cin, t);
+      };
+    }
+
     rt.regOperator(
       (_rt: JscppRt, _cin: JscppVal, targetStr: JscppVal) => {
         const cinState = _cin.v as { buf: string; eofbit?: boolean; failbit?: boolean };
@@ -3157,6 +3379,9 @@ function registerSetSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
   const elemTypeName = spec.elemType ?? 'int';
   const ordered = spec.kind === 'set' || spec.kind === 'multiset';
   const multi = spec.kind === 'multiset';
+  const descOrder = Boolean(spec.minHeap);
+  const cmpOrdered = (a: JscppVal, b: JscppVal) =>
+    descOrder ? -compareJscppValues(rt, a, b) : compareJscppValues(rt, a, b);
   const setType = rt.newClass(spec.canonicalName, []);
   rt.types[rt.getTypeSignature(setType)] = {
     father: 'object',
@@ -3167,6 +3392,7 @@ function registerSetSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
         __elemTypeName: elemTypeName,
         __ordered: ordered,
         __multi: multi,
+        __descOrder: descOrder,
         __items: [] as JscppVal[],
         members: {},
       };
@@ -3197,7 +3423,7 @@ function registerSetSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
       let hi = items.length;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (compareJscppValues(rt, items[mid], val) < 0) lo = mid + 1;
+        if (cmpOrdered(items[mid], val) < 0) lo = mid + 1;
         else hi = mid;
       }
       items.splice(lo, 0, val);
@@ -3336,7 +3562,7 @@ function registerSetSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
       let hi = items.length;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (compareJscppValues(rt, items[mid], target) < 0) lo = mid + 1;
+        if (cmpOrdered(items[mid], target) < 0) lo = mid + 1;
         else hi = mid;
       }
       return makeIter(self, lo);
@@ -3356,7 +3582,7 @@ function registerSetSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
       let hi = items.length;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (compareJscppValues(rt, items[mid], target) <= 0) lo = mid + 1;
+        if (cmpOrdered(items[mid], target) <= 0) lo = mid + 1;
         else hi = mid;
       }
       return makeIter(self, lo);
@@ -3446,6 +3672,9 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
   });
 
   const ordered = spec.kind === 'map';
+  const descOrder = Boolean(spec.minHeap);
+  const cmpKey = (a: JscppVal, b: JscppVal) =>
+    descOrder ? -compareJscppValues(rt, a, b) : compareJscppValues(rt, a, b);
   const mapType = rt.newClass(spec.canonicalName, []);
   rt.types[rt.getTypeSignature(mapType)] = {
     father: 'object',
@@ -3457,6 +3686,7 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
         __valTypeName: valTypeName,
         __entryPairTypeName: entryPairName,
         __ordered: ordered,
+        __descOrder: descOrder,
         __mapEntries: [] as Array<{ key: JscppVal; val: JscppVal }>,
         members: {},
       };
@@ -3500,7 +3730,7 @@ function registerMapSpec(rt: JscppRt, spec: StlTypeSpec, iterType: JscppType): J
       let hi = entries.length;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (compareJscppValues(rt, entries[mid].key, k) < 0) lo = mid + 1;
+        if (cmpKey(entries[mid].key, k) < 0) lo = mid + 1;
         else hi = mid;
       }
       entries.splice(lo, 0, { key: k, val: v });
@@ -4318,6 +4548,68 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
     );
   }
 
+  const makeExtremumFn = (isMax: boolean) =>
+    (_rt: JscppRt, _this: unknown, beginVal: JscppVal, endVal: JscppVal) => {
+      const sliceInfo = resolveSliceForIterPair(rt, beginVal, endVal);
+      if (!sliceInfo || sliceInfo.start >= sliceInfo.end) return endVal;
+      const { kind, start, end, container } = sliceInfo;
+      const arr =
+        kind === 'c_array'
+          ? (container.v as { target: JscppVal[] }).target
+          : (container.v as { __items: JscppVal[] }).__items;
+      let best = start;
+      for (let k = start + 1; k < end; k++) {
+        const cmp = compareJscppValues(rt, arr[k], arr[best]);
+        if (isMax ? cmp > 0 : cmp < 0) best = k;
+      }
+      if (kind === 'c_array') {
+        return rt.val(beginVal.t, { target: arr, position: best }, false);
+      }
+      return rt.val(
+        iterType,
+        { __cfKind: 'iter', __kind: 'array', __container: container, __idx: best, members: {} },
+        false,
+      );
+    };
+  if (!('min_element' in gVars)) {
+    rt.regFunc(makeExtremumFn(false), 'global', 'min_element', ['?'], iterType);
+  }
+  if (!('max_element' in gVars)) {
+    rt.regFunc(makeExtremumFn(true), 'global', 'max_element', ['?'], iterType);
+  }
+  if (!('unique' in gVars)) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, beginVal: JscppVal, endVal: JscppVal) => {
+        const sliceInfo = resolveSliceForIterPair(rt, beginVal, endVal);
+        if (!sliceInfo || sliceInfo.start >= sliceInfo.end) return endVal;
+        const { kind, start, end, container } = sliceInfo;
+        const arr =
+          kind === 'c_array'
+            ? (container.v as { target: JscppVal[] }).target
+            : (container.v as { __items: JscppVal[] }).__items;
+        let write = start + 1;
+        for (let read = start + 1; read < end; read++) {
+          if (compareJscppValues(rt, arr[read], arr[write - 1]) !== 0) {
+            arr[write] = deepCloneJscppVal(rt, arr[read]);
+            write++;
+          }
+        }
+        if (kind === 'c_array') {
+          return rt.val(beginVal.t, { target: arr, position: write }, false);
+        }
+        return rt.val(
+          iterType,
+          { __cfKind: 'iter', __kind: 'array', __container: container, __idx: write, members: {} },
+          false,
+        );
+      },
+      'global',
+      'unique',
+      ['?'],
+      iterType,
+    );
+  }
+
   if (!('accumulate' in gVars)) {
     rt.regFunc(
       (_rt: JscppRt, _this: unknown, beginVal: JscppVal, endVal: JscppVal, initVal: JscppVal) => {
@@ -4337,7 +4629,7 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
       'global',
       'accumulate',
       ['?'],
-      rt.intTypeLiteral,
+      rt.voidTypeLiteral,
     );
   }
 
@@ -4351,26 +4643,27 @@ function registerGlobalStlHelpers(rt: JscppRt, strType: JscppType, iterType: Jsc
     }
     return rt.val(a.t, x);
   };
-  if (!('gcd' in gVars)) rt.regFunc(gcdImpl, 'global', 'gcd', ['?'], rt.intTypeLiteral);
-  if (!('__gcd' in gVars)) rt.regFunc(gcdImpl, 'global', '__gcd', ['?'], rt.intTypeLiteral);
+  if (!('gcd' in gVars)) rt.regFunc(gcdImpl, 'global', 'gcd', ['?'], rt.voidTypeLiteral);
+  if (!('__gcd' in gVars)) rt.regFunc(gcdImpl, 'global', '__gcd', ['?'], rt.voidTypeLiteral);
   if (!('lcm' in gVars)) {
     rt.regFunc(
       (_rt: JscppRt, _this: unknown, a: JscppVal, b: JscppVal) => {
         let x = Math.abs(Math.trunc(Number(a.v)));
         let y = Math.abs(Math.trunc(Number(b.v)));
         if (x === 0 || y === 0) return rt.val(a.t, 0);
-        const orig = x * y;
+        const ax = x;
+        const ay = y;
         while (y !== 0) {
           const t = x % y;
           x = y;
           y = t;
         }
-        return rt.val(a.t, orig / x);
+        return rt.val(a.t, (ax / x) * ay);
       },
       'global',
       'lcm',
       ['?'],
-      rt.intTypeLiteral,
+      rt.voidTypeLiteral,
     );
   }
 
@@ -4449,7 +4742,18 @@ function loadCppStlRuntime(
       return;
     }
     if (type?.type === 'class' && type.name === '__cf_auto' && initval?.t) {
-      return origDefVar.call(this, varname, initval.t, initval);
+      const kind = (initval.v as { __cfKind?: string } | undefined)?.__cfKind;
+      const cloned =
+        initval.t.type === 'class' && kind && kind !== 'iter' && kind !== 'sstream'
+          ? deepCloneJscppVal(this, initval)
+          : initval;
+      return origDefVar.call(this, varname, cloned.t, cloned);
+    }
+    if (varname !== '__cf_self' && type?.type === 'class' && initval && initval.t?.type === 'class') {
+      const kind = (initval.v as { __cfKind?: string } | undefined)?.__cfKind;
+      if (kind && kind !== 'iter' && kind !== 'sstream') {
+        return origDefVar.call(this, varname, type, deepCloneJscppVal(this, initval));
+      }
     }
     return origDefVar.call(this, varname, type, initval);
   };
@@ -4660,6 +4964,559 @@ export function installCppStlIncludes(
         loadCppStlRuntime(rt, getPendingSpecs());
       },
     };
+  }
+
+  // Wrap cstdio & stdio.h so pure C/C++ programs get 64-bit long long, fixed `puts` (trailing `\n`),
+  // `%lld`/`%lf`/`%zu`/`%i` in `printf`/`sprintf`/`scanf`/`sscanf`, plus captured stdin!
+  const CSTDIO_PATCHED = Symbol('cf_cstdio_patched');
+  const wrapCstdio = (origMod: { load: (rt: unknown) => void }) => ({
+    load(rtRaw: unknown) {
+      const rt = rtRaw as JscppRt & { [CSTDIO_PATCHED]?: boolean };
+      if (rt[CSTDIO_PATCHED]) return;
+      rt[CSTDIO_PATCHED] = true;
+      // Intercept stdio.drain() while origMod loads so we capture the initial stdin buffer
+      // instead of losing it to cstdio's private local `input_stream` variable.
+      let capturedDrain: string | null = null;
+      const stdioObj = rt.config?.stdio as { drain: () => string | null; write: (s: string) => void } | undefined;
+      const origDrain = stdioObj?.drain?.bind(stdioObj);
+      if (stdioObj && origDrain) {
+        stdioObj.drain = () => {
+          const val = origDrain();
+          if (val !== null && val !== undefined && capturedDrain === null) {
+            capturedDrain = String(val);
+          }
+          return val;
+        };
+      }
+      try {
+        origMod.load(rtRaw);
+      } finally {
+        if (stdioObj && origDrain) {
+          stdioObj.drain = origDrain;
+        }
+      }
+      patch64BitLongLongRuntime(rt);
+      const charPtr = rt.normalPointerType(rt.charTypeLiteral);
+      const gVars = rt.scope[0].variables;
+      const gHandlers = (rt.types as Record<string, { handlers?: Record<string, unknown> }>)['global']?.handlers;
+      const replaceGlobalFunc = (name: string) => {
+        delete gVars[name];
+        if (gHandlers) delete gHandlers[name];
+      };
+
+      const fmtValue = (spec: string, val: JscppVal | undefined): string => {
+        const m = /^%([-+ #0]*)(\d*)(?:\.(\d+))?(?:hh|h|ll|l|z|j|t)?([diuoxXfFeEgGaAcsp%])$/.exec(spec);
+        if (!m || !val) return spec;
+        const flags = m[1] || '';
+        const width = m[2] ? Number.parseInt(m[2], 10) : 0;
+        const prec = m[3] !== undefined ? Number.parseInt(m[3], 10) : undefined;
+        const conv = m[4];
+        let out = '';
+        const signPlus = flags.includes('+');
+        const signSpace = flags.includes(' ');
+        const leftAlign = flags.includes('-');
+        const zeroPad = flags.includes('0') && !leftAlign;
+        const altForm = flags.includes('#');
+
+        if (conv === 's') {
+          out = extractJsString(rt, val);
+          if (prec !== undefined) out = out.slice(0, prec);
+        } else if (conv === 'c') {
+          out = String.fromCharCode(Number(val.v) & 0xff);
+        } else if (conv === 'd' || conv === 'i') {
+          const n = Math.trunc(Number(val.v));
+          const neg = n < 0;
+          let digits = String(Math.abs(n));
+          if (prec !== undefined) digits = digits.padStart(prec, '0');
+          const prefix = neg ? '-' : signPlus ? '+' : signSpace ? ' ' : '';
+          if (width > prefix.length + digits.length && zeroPad && prec === undefined) {
+            out = prefix + digits.padStart(width - prefix.length, '0');
+          } else {
+            out = prefix + digits;
+          }
+        } else if (conv === 'u' || conv === 'x' || conv === 'X' || conv === 'o') {
+          const raw = Math.trunc(Number(val.v));
+          const u =
+            spec.includes('ll')
+              ? BigInt.asUintN(64, BigInt(raw))
+              : BigInt.asUintN(32, BigInt(raw));
+          const base = conv === 'u' ? 10 : conv === 'o' ? 8 : 16;
+          let digits = u.toString(base);
+          if (conv === 'X') digits = digits.toUpperCase();
+          if (prec !== undefined) digits = digits.padStart(prec, '0');
+          const prefix = altForm && u !== 0n ? (conv === 'x' ? '0x' : conv === 'X' ? '0X' : conv === 'o' ? '0' : '') : '';
+          if (width > prefix.length + digits.length && zeroPad && prec === undefined) {
+            out = prefix + digits.padStart(width - prefix.length, '0');
+          } else {
+            out = prefix + digits;
+          }
+        } else if (conv === 'f' || conv === 'F') {
+          const n = Number(val.v);
+          const p = prec ?? 6;
+          const neg = n < 0 || Object.is(n, -0);
+          const prefix = neg ? '-' : signPlus ? '+' : signSpace ? ' ' : '';
+          const body = Math.abs(n).toFixed(p);
+          out = prefix + body;
+        } else if (conv === 'e' || conv === 'E') {
+          const n = Number(val.v);
+          const p = prec ?? 6;
+          let body = n.toExponential(p).replace(/e([+-])(\d)$/, 'e$10$2');
+          if (conv === 'E') body = body.toUpperCase();
+          out = body;
+        } else if (conv === 'g' || conv === 'G') {
+          const n = Number(val.v);
+          const p = prec === undefined ? 6 : Math.max(1, prec);
+          let body = n.toPrecision(p);
+          if (body.includes('.') && !altForm) body = body.replace(/\.?0+(?=$|e)/i, '');
+          if (conv === 'G') body = body.toUpperCase();
+          out = body;
+        } else if (conv === 'p') {
+          out = '0x' + Math.abs(Math.trunc(Number(val.v) || 0)).toString(16);
+        } else {
+          out = String(val.v ?? '');
+        }
+        if (width > out.length) {
+          const pad = width - out.length;
+          if (leftAlign) out = out + ' '.repeat(pad);
+          else if (zeroPad && /^[+-]/.test(out) && (conv === 'f' || conv === 'F' || conv === 'e' || conv === 'E' || conv === 'g' || conv === 'G')) {
+            out = out[0] + '0'.repeat(pad) + out.slice(1);
+          } else if (zeroPad && (conv === 'f' || conv === 'F' || conv === 'e' || conv === 'E' || conv === 'g' || conv === 'G')) {
+            out = '0'.repeat(pad) + out;
+          } else {
+            out = ' '.repeat(pad) + out;
+          }
+        }
+        return out;
+      };
+
+      const runFormat = (fmtVal: JscppVal, params: JscppVal[]): string => {
+        const fmt = rt.getStringFromCharArray(fmtVal);
+        let idx = 0;
+        return fmt.replace(
+          /%%|%[-+ #0]*(?:\d+)?(?:\.\d+)?(?:hh|h|ll|l|z|j|t)?[diuoxXfFeEgGaAcsp]/g,
+          (token) => {
+            if (token === '%%') return '%';
+            return fmtValue(token, params[idx++]);
+          },
+        );
+      };
+
+      // Override puts to include trailing `\n` per C standard
+      replaceGlobalFunc('puts');
+      rt.regFunc(
+        (_rt: JscppRt, _this: unknown, charPtrVal: JscppVal) => {
+          const s = rt.getStringFromCharArray(charPtrVal) + '\n';
+          (rt.config as { stdio: { write: (x: string) => void } }).stdio.write(s);
+          return rt.val(rt.intTypeLiteral, s.length);
+        },
+        'global',
+        'puts',
+        [charPtr],
+        rt.intTypeLiteral,
+      );
+
+      // Override printf & sprintf to support `%lld`, `%llu`, `%ld`, `%lf`, `%zu`, `%i`, etc.
+      replaceGlobalFunc('printf');
+      rt.regFunc(
+        (_rt: JscppRt, _this: unknown, fmtVal: JscppVal, ...params: JscppVal[]) => {
+          const s = runFormat(fmtVal, params);
+          (rt.config as { stdio: { write: (x: string) => void } }).stdio.write(s);
+          return rt.val(rt.intTypeLiteral, s.length);
+        },
+        'global',
+        'printf',
+        [charPtr, '?'],
+        rt.intTypeLiteral,
+      );
+
+      replaceGlobalFunc('sprintf');
+      rt.regFunc(
+        (_rt: JscppRt, _this: unknown, targetVal: JscppVal, fmtVal: JscppVal, ...params: JscppVal[]) => {
+          const s = runFormat(fmtVal, params);
+          const arr = targetVal.v as { target: JscppVal[]; position: number };
+          const base = arr.position ?? 0;
+          for (let i = 0; i < s.length; i++) {
+            arr.target[base + i] = rt.val(rt.charTypeLiteral, s.charCodeAt(i));
+          }
+          arr.target[base + s.length] = rt.val(rt.charTypeLiteral, 0);
+          return rt.val(rt.intTypeLiteral, s.length);
+        },
+        'global',
+        'sprintf',
+        [charPtr, charPtr, '?'],
+        rt.intTypeLiteral,
+      );
+
+      // Shared stdin buffer (syncs with `cin.v.buf` if `<iostream>` already drained `stdio.drain()`)
+      let sharedBuf: string | null = capturedDrain;
+      const syncFromCin = () => {
+        const cinState = rt.scope[0]?.variables['cin']?.v as { buf?: string } | undefined;
+        if (cinState && typeof cinState.buf === 'string') return cinState;
+        return null;
+      };
+      const getBuf = () => {
+        const cinState = syncFromCin();
+        if (cinState && typeof cinState.buf === 'string') return cinState.buf;
+        if (sharedBuf === null) {
+          const d = (rt.config as { stdio: { drain: () => string | null } }).stdio.drain();
+          sharedBuf = d ?? '';
+        }
+        return sharedBuf;
+      };
+      const setBuf = (rest: string) => {
+        const cinState = syncFromCin();
+        if (cinState) cinState.buf = rest;
+        else sharedBuf = rest;
+      };
+
+      const parseWithScanf = (buf: string, fmt: string, args: JscppVal[]): { count: number; rest: string } => {
+        let rest = buf;
+        let count = 0;
+        let argIdx = 0;
+        let fi = 0;
+        while (fi < fmt.length) {
+          if (/\s/.test(fmt[fi])) {
+            rest = rest.replace(/^\s+/, '');
+            while (fi < fmt.length && /\s/.test(fmt[fi])) fi++;
+            continue;
+          }
+          if (fmt[fi] !== '%') {
+            if (rest[0] === fmt[fi]) {
+              rest = rest.slice(1);
+              fi++;
+              continue;
+            }
+            break;
+          }
+          fi++;
+          if (fmt[fi] === '%') {
+            if (rest[0] === '%') { rest = rest.slice(1); fi++; continue; }
+            break;
+          }
+          const m = /^(\*)?(\d+)?(?:hh|h|ll|l|z|j|t)?([diuoxXfFeEgGcs])/.exec(fmt.slice(fi));
+          if (!m) break;
+          fi += m[0].length;
+          const suppress = Boolean(m[1]);
+          const maxW = m[2] ? Number.parseInt(m[2], 10) : Infinity;
+          const conv = m[3];
+          if (conv !== 'c') rest = rest.replace(/^\s+/, '');
+          if (rest.length === 0) {
+            return { count: count === 0 ? -1 : count, rest };
+          }
+          const slice = Number.isFinite(maxW) ? rest.slice(0, maxW) : rest;
+          let consumed = 0;
+          let rawStr: string | null = null;
+          if (conv === 'c') {
+            const n = Number.isFinite(maxW) ? Math.min(maxW, rest.length) : 1;
+            rawStr = rest.slice(0, n);
+            consumed = rawStr.length;
+          } else if (conv === 's') {
+            const sm = /^\S+/.exec(slice);
+            if (!sm) break;
+            rawStr = sm[0];
+            consumed = rawStr.length;
+          } else if (conv === 'x' || conv === 'X') {
+            const xm = /^[-+]?(?:0[xX])?[0-9a-fA-F]+/.exec(slice);
+            if (!xm) break;
+            rawStr = xm[0];
+            consumed = rawStr.length;
+          } else if (conv === 'o') {
+            const om = /^[-+]?[0-7]+/.exec(slice);
+            if (!om) break;
+            rawStr = om[0];
+            consumed = rawStr.length;
+          } else if (conv === 'f' || conv === 'F' || conv === 'e' || conv === 'E' || conv === 'g' || conv === 'G') {
+            const fm = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/.exec(slice);
+            if (!fm) break;
+            rawStr = fm[0];
+            consumed = rawStr.length;
+          } else {
+            const dm = /^[-+]?(?:0[xX][0-9a-fA-F]+|\d+)/.exec(slice);
+            if (!dm) break;
+            rawStr = dm[0];
+            consumed = rawStr.length;
+          }
+          if (rawStr === null) break;
+          rest = rest.slice(consumed);
+          if (suppress) continue;
+          const target = args[argIdx++];
+          if (!target) break;
+          if (conv === 's' || (conv === 'c' && rt.isArrayType(target))) {
+            const arr = target.v as { target: JscppVal[]; position: number };
+            const base = arr.position ?? 0;
+            for (let k = 0; k < rawStr.length; k++) {
+              arr.target[base + k] = rt.val(rt.charTypeLiteral, rawStr.charCodeAt(k));
+            }
+            if (conv === 's') {
+              arr.target[base + rawStr.length] = rt.val(rt.charTypeLiteral, 0);
+            }
+          } else if (conv === 'c') {
+            const ptr = target.v as { target: JscppVal };
+            ptr.target.v = rawStr.charCodeAt(0);
+          } else if (conv === 'f' || conv === 'F' || conv === 'e' || conv === 'E' || conv === 'g' || conv === 'G') {
+            const ptr = target.v as { target: JscppVal };
+            ptr.target.v = Number.parseFloat(rawStr);
+          } else {
+            const base =
+              conv === 'x' || conv === 'X'
+                ? 16
+                : conv === 'o'
+                  ? 8
+                  : conv === 'i' && /^[-+]?0[xX]/.test(rawStr)
+                    ? 16
+                    : conv === 'i' && /^[-+]?0[0-7]/.test(rawStr)
+                      ? 8
+                      : 10;
+            const num = Number.parseInt(rawStr, base);
+            const ptr = target.v as { target: JscppVal };
+            ptr.target.v = rt.val(ptr.target.t, num).v;
+          }
+          count++;
+        }
+        return { count, rest };
+      };
+
+      replaceGlobalFunc('scanf');
+      rt.regFunc(
+        (_rt: JscppRt, _this: unknown, fmtVal: JscppVal, ...args: JscppVal[]) => {
+          const fmt = rt.getStringFromCharArray(fmtVal);
+          const res = parseWithScanf(getBuf(), fmt, args);
+          setBuf(res.rest);
+          return rt.val(rt.intTypeLiteral, res.count);
+        },
+        'global',
+        'scanf',
+        [charPtr, '?'],
+        rt.intTypeLiteral,
+      );
+
+      replaceGlobalFunc('sscanf');
+      rt.regFunc(
+        (_rt: JscppRt, _this: unknown, srcVal: JscppVal, fmtVal: JscppVal, ...args: JscppVal[]) => {
+          const src = rt.getStringFromCharArray(srcVal);
+          const fmt = rt.getStringFromCharArray(fmtVal);
+          const res = parseWithScanf(src, fmt, args);
+          return rt.val(rt.intTypeLiteral, res.count);
+        },
+        'global',
+        'sscanf',
+        [charPtr, charPtr, '?'],
+        rt.intTypeLiteral,
+      );
+    },
+  });
+
+  const origCstdio = inc.cstdio || inc['stdio.h'];
+  if (origCstdio) {
+    const wrappedCstdio = wrapCstdio(origCstdio);
+    if (inc.cstdio) inc.cstdio = wrappedCstdio;
+    if (inc['stdio.h']) inc['stdio.h'] = wrappedCstdio;
+  }
+
+  // Wrap iomanip to fix JSCPP stripping trailing zeros from integers in setprecision (e.g. `100` -> `1`)
+  const origIomanip = inc.iomanip;
+  if (origIomanip) {
+    const IOMANIP_PATCHED = Symbol('cf_iomanip_patched');
+    inc.iomanip = {
+      load(rtRaw: unknown) {
+        const rt = rtRaw as JscppRt & { [IOMANIP_PATCHED]?: boolean };
+        origIomanip.load(rtRaw);
+        if (rt[IOMANIP_PATCHED]) return;
+        rt[IOMANIP_PATCHED] = true;
+        const ostreamHandlers = rt.types['[ostream]']?.handlers;
+        const shiftEntry = ostreamHandlers?.['o(<<)'];
+        const manipFn = shiftEntry?.functions?.['[iomanipulator]'];
+        if (shiftEntry?.functions && manipFn) {
+          shiftEntry.functions['[iomanipulator]'] = (_rt: JscppRt, _cout: JscppVal, m: JscppVal) => {
+            const res = manipFn(_rt, _cout, m) as JscppVal & {
+              manipulators?: {
+                config: Record<string, unknown>;
+                active: Record<string, unknown>;
+                use: (o: JscppVal) => JscppVal;
+              };
+            };
+            const manips = res?.manipulators;
+            if (manips && !(manips as { __cfPatched?: boolean }).__cfPatched) {
+              (manips as { __cfPatched?: boolean }).__cfPatched = true;
+              const origUse = manips.use.bind(manips);
+              manips.use = (o: JscppVal): JscppVal => {
+                if (rt.isNumericType(o) && rt.isFloatType(o) && !manips.active.fixed && manips.active.setprecision != null) {
+                  const p = Math.max(1, Number(manips.config.setprecision ?? 6));
+                  const raw = Number(o.v).toPrecision(p);
+                  let tarStr = raw;
+                  if (raw.includes('e') || raw.includes('E')) {
+                    tarStr = raw.replace(/\.?0+(e[+-]?\d+)$/i, '$1');
+                  } else if (raw.includes('.')) {
+                    tarStr = raw.replace(/\.?0+$/, '');
+                  }
+                  if (manips.active.setw != null) {
+                    const fill = manips.active.setfill != null ? String(manips.config.setfill) : ' ';
+                    const width = Number(manips.config.setw ?? 0);
+                    while (tarStr.length < width) tarStr = fill + tarStr;
+                    delete manips.active.setw;
+                  }
+                  return rt.makeCharArrayFromString(tarStr);
+                }
+                return origUse(o);
+              };
+            }
+            return res;
+          };
+        }
+      },
+    };
+  }
+
+  // Ensure pure C math/stdlib/cstring programs also get core numeric fixes (Math.trunc div, unsigned wrap, memset, round)
+  const wrappedCoreModules = new Map<{ load: (rt: unknown) => void }, { load: (rt: unknown) => void }>();
+  for (const coreName of ['cmath', 'math.h', 'cstdlib', 'stdlib.h', 'cstring', 'string.h']) {
+    const origMod = inc[coreName];
+    if (!origMod) continue;
+    if (wrappedCoreModules.has(origMod)) {
+      inc[coreName] = wrappedCoreModules.get(origMod)!;
+      continue;
+    }
+    const isMath = coreName === 'cmath' || coreName === 'math.h';
+    const isStdlib = coreName === 'cstdlib' || coreName === 'stdlib.h';
+    const isCstring = coreName === 'cstring' || coreName === 'string.h';
+    const wrapped = {
+      load(rtRaw: unknown) {
+        const rt = rtRaw as JscppRt;
+        const gVars = rt.scope[0].variables;
+        const gHandlers = (rt.types as Record<string, { handlers?: Record<string, unknown> }>)['global']?.handlers;
+        if (isStdlib) {
+          // Remove pre-registered labs if STL loaded first (e.g. via <bits/stdc++.h>) so cstdlib won't throw duplicate error
+          delete gVars['labs'];
+          if (gHandlers) delete gHandlers['labs'];
+        }
+        origMod.load(rtRaw);
+        patchCoreNumericRuntime(rt);
+        const hasGlobal = (name: string) => name in gVars || Boolean(gHandlers && name in gHandlers);
+        if (isMath) {
+          if (!hasGlobal('round')) {
+            rt.regFunc(
+              (_rt: JscppRt, _this: unknown, x: JscppVal) => {
+                const v = Number(x.v);
+                return rt.val(rt.doubleTypeLiteral, v >= 0 ? Math.floor(v + 0.5) : Math.ceil(v - 0.5));
+              },
+              'global',
+              'round',
+              [rt.doubleTypeLiteral],
+              rt.doubleTypeLiteral,
+            );
+          }
+          if (!hasGlobal('trunc')) {
+            rt.regFunc(
+              (_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.doubleTypeLiteral, Math.trunc(Number(x.v))),
+              'global',
+              'trunc',
+              [rt.doubleTypeLiteral],
+              rt.doubleTypeLiteral,
+            );
+          }
+          if (!hasGlobal('cbrt')) {
+            rt.regFunc(
+              (_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.doubleTypeLiteral, Math.cbrt(Number(x.v))),
+              'global',
+              'cbrt',
+              [rt.doubleTypeLiteral],
+              rt.doubleTypeLiteral,
+            );
+          }
+          if (!hasGlobal('log2')) {
+            rt.regFunc(
+              (_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.doubleTypeLiteral, Math.log2(Number(x.v))),
+              'global',
+              'log2',
+              [rt.doubleTypeLiteral],
+              rt.doubleTypeLiteral,
+            );
+          }
+          if (!hasGlobal('hypot')) {
+            rt.regFunc(
+              (_rt: JscppRt, _this: unknown, x: JscppVal, y: JscppVal) =>
+                rt.val(rt.doubleTypeLiteral, Math.hypot(Number(x.v), Number(y.v))),
+              'global',
+              'hypot',
+              [rt.doubleTypeLiteral, rt.doubleTypeLiteral],
+              rt.doubleTypeLiteral,
+            );
+          }
+          if (!hasGlobal('fmod')) {
+            rt.regFunc(
+              (_rt: JscppRt, _this: unknown, x: JscppVal, y: JscppVal) =>
+                rt.val(rt.doubleTypeLiteral, Number(x.v) % Number(y.v)),
+              'global',
+              'fmod',
+              [rt.doubleTypeLiteral, rt.doubleTypeLiteral],
+              rt.doubleTypeLiteral,
+            );
+          }
+        }
+        if (isStdlib) {
+          // Fix JSCPP div() and ldiv() using Math.floor instead of Math.trunc for negative numerators
+          const replaceDiv = (fnName: string, typeLit: JscppType, resName: string) => {
+            if (!(resName in gVars) && `[${resName}]` in rt.types) {
+              delete gVars[fnName];
+              if (gHandlers) delete gHandlers[fnName];
+              const resType: JscppType = { type: 'class', name: resName };
+              rt.regFunc(
+                (_rt: JscppRt, _this: unknown, numer: JscppVal, denom: JscppVal) => {
+                  const n = Number(numer.v);
+                  const d = Number(denom.v);
+                  if (d === 0) rt.raiseException('divided by zero');
+                  return {
+                    t: resType,
+                    v: {
+                      members: {
+                        quot: rt.val(typeLit, Math.trunc(n / d)),
+                        rem: rt.val(typeLit, n % d),
+                      },
+                    },
+                  };
+                },
+                'global',
+                fnName,
+                [typeLit, typeLit],
+                resType,
+              );
+            }
+          };
+          replaceDiv('div', rt.intTypeLiteral, 'div_t');
+          replaceDiv('ldiv', rt.longTypeLiteral, 'ldiv_t');
+        }
+        if (isCstring) {
+          if (!hasGlobal('memset')) {
+            const fillWalk = (node: JscppVal, byteVal: number) => {
+              if (!node || typeof node !== 'object') return;
+              if (rt.isArrayType(node) && Array.isArray((node.v as { target?: JscppVal[] })?.target)) {
+                for (const elem of (node.v as { target: JscppVal[] }).target) fillWalk(elem, byteVal);
+                return;
+              }
+              if (rt.isPrimitiveType(node)) {
+                const b = byteVal & 0xff;
+                if (b === 0) node.v = 0;
+                else if (b === 0xff && !rt.isCharType(node.t)) node.v = -1;
+                else if (rt.isCharType(node.t)) node.v = b;
+                else node.v = ((b << 24) | (b << 16) | (b << 8) | b) | 0;
+              }
+            };
+            rt.regFunc(
+              (_rt: JscppRt, _this: unknown, dst: JscppVal, val: JscppVal) => {
+                fillWalk(dst, Number(val.v));
+                return dst;
+              },
+              'global',
+              'memset',
+              ['?'],
+              rt.voidTypeLiteral,
+            );
+          }
+        }
+      },
+    };
+    wrappedCoreModules.set(origMod, wrapped);
+    inc[coreName] = wrapped;
   }
 
   const stlLoader = {

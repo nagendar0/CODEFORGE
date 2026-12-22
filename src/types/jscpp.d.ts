@@ -35,3 +35,37 @@ declare module 'JSCPP' {
   const JSCPP: JSCPPApi;
   export default JSCPP;
 }
+
+declare module 'JSCPP/lib/ast' {
+  const ast: {
+    parse: (txt: string, options?: Record<string, unknown>) => unknown;
+    SyntaxError: new (...args: unknown[]) => Error;
+  };
+  export = ast;
+}
+
+declare module 'JSCPP/lib/preprocessor' {
+  export function parse(rt: unknown, code: string): string;
+}
+
+declare module 'JSCPP/lib/rt' {
+  export class CRuntime {
+    constructor(config?: Record<string, unknown>);
+  }
+}
+
+declare module 'pegjs-util' {
+  export interface PegParseError {
+    line: number;
+    column: number;
+    message: string;
+    found: string;
+    expected: unknown;
+  }
+  export function parse(
+    parser: unknown,
+    txt: string,
+    options?: Record<string, unknown>,
+  ): { ast: unknown; error: PegParseError | null };
+}
+

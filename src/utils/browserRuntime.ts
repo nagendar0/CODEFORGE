@@ -359,12 +359,47 @@ function getLoadedSkulpt(): SkulptGlobal | undefined {
   return undefined;
 }
 
-async function ensureSkulpt(): Promise<SkulptGlobal> {
+async function evalScriptInWorker(srcUrl: string): Promise<void> {
+  const g = globalThis as unknown as { window?: unknown };
+  if (typeof g.window === 'undefined') {
+    g.window = globalThis;
+  }
+  const resp = await fetch(srcUrl);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch runtime script (${srcUrl}): HTTP ${resp.status}`);
+  }
+  const code = await resp.text();
+  // eslint-disable-next-line no-eval
+  (0, eval)(code);
+}
+
+async function ensureSkulpt(origin?: string): Promise<SkulptGlobal> {
   const existing = getLoadedSkulpt();
   if (existing) {
     return existing;
   }
   if (typeof document === 'undefined') {
+    if (typeof fetch === 'function' && typeof self !== 'undefined') {
+      if (skulptLoadPromise) return skulptLoadPromise;
+      const base = origin || (typeof location !== 'undefined' ? location.origin : '');
+      const skUrl = base ? new URL('/runtimes/skulpt.min.js', base).toString() : '/runtimes/skulpt.min.js';
+      const stdUrl = base
+        ? new URL('/runtimes/skulpt-stdlib.js', base).toString()
+        : '/runtimes/skulpt-stdlib.js';
+      skulptLoadPromise = (async () => {
+        await evalScriptInWorker(skUrl);
+        await evalScriptInWorker(stdUrl);
+        const loaded = getLoadedSkulpt();
+        if (!loaded) {
+          throw new Error('Built-in Python engine failed to initialize in worker.');
+        }
+        return loaded;
+      })().catch((err) => {
+        skulptLoadPromise = null;
+        throw err;
+      });
+      return skulptLoadPromise;
+    }
     throw new Error('Built-in Python engine is only initialized in a DOM or preloaded Skulpt context.');
   }
   if (skulptLoadPromise) return skulptLoadPromise;
@@ -385,11 +420,34 @@ async function ensureSkulpt(): Promise<SkulptGlobal> {
   return skulptLoadPromise;
 }
 
+export function prewarmBrowserRuntimesDirect(options?: {
+  includePython?: boolean;
+  origin?: string;
+}): void {
+  ensureJscppIncludes();
+  if (options?.includePython !== false) {
+    void ensureSkulpt(options?.origin).catch(() => {
+      // Ignore background prewarm failures (e.g. partial asset cache or headless env)
+    });
+  }
+}
+
 export function prewarmBrowserRuntimes(options?: { includePython?: boolean }): void {
   ensureJscppIncludes();
+  if (typeof Worker !== 'undefined' && typeof window !== 'undefined') {
+    const worker = getOrCreateRuntimeWorker();
+    if (worker) {
+      worker.postMessage({
+        type: 'prewarm',
+        includePython: options?.includePython !== false,
+        origin: window.location.origin,
+      });
+      return;
+    }
+  }
   if (options?.includePython !== false && typeof window !== 'undefined' && typeof document !== 'undefined') {
     void ensureSkulpt().catch(() => {
-      // Ignore background prewarm failures (e.g. partial asset cache or headless env)
+      // Ignore background prewarm failures
     });
   }
 }
@@ -704,7 +762,166 @@ function readJscppVariablesSafely(
   return locals;
 }
 
+type PendingWorkerJob =
+  | {
+      kind: 'execute';
+      request: ExecutionRequest;
+      resolve: (res: ExecutionResult) => void;
+      reject: (err: unknown) => void;
+    }
+  | {
+      kind: 'debug';
+      request: ExecutionRequest;
+      resolve: (res: DebugTraceResult) => void;
+      reject: (err: unknown) => void;
+    };
+
+let runtimeWorker: Worker | null = null;
+let runtimeWorkerFailed = false;
+const pendingWorkerJobs = new Map<string, PendingWorkerJob>();
+
+function buildTerminatedExecutionResult(request: ExecutionRequest): ExecutionResult {
+  return {
+    jobId: request.jobId,
+    languageId: request.languageId,
+    status: 'terminated',
+    phase: 'run',
+    stdout: '',
+    stderr: '',
+    compileOutput: '',
+    exitCode: null,
+    durationMs: 0,
+    compileDurationMs: 0,
+    truncated: false,
+    runtimeUsed:
+      request.languageId === 'cpp'
+        ? 'Built-in C++'
+        : request.languageId === 'c'
+          ? 'Built-in C'
+          : 'Built-in Python',
+    errorMessage: 'Execution terminated by user.',
+  };
+}
+
+function buildTerminatedDebugTrace(request: ExecutionRequest): DebugTraceResult {
+  return {
+    jobId: request.jobId,
+    languageId: request.languageId,
+    status: 'terminated',
+    steps: [],
+    totalSteps: 0,
+    truncatedTrace: false,
+    stdout: '',
+    stderr: '',
+    compileOutput: '',
+    exitCode: null,
+    durationMs: 0,
+    runtimeUsed:
+      request.languageId === 'cpp'
+        ? 'Built-in C++'
+        : request.languageId === 'c'
+          ? 'Built-in C'
+          : 'Built-in Python',
+    errorMessage: 'Debug trace terminated by user.',
+  };
+}
+
+function getOrCreateRuntimeWorker(): Worker | null {
+  if (runtimeWorkerFailed || typeof Worker === 'undefined' || typeof window === 'undefined') {
+    return null;
+  }
+  if (runtimeWorker) return runtimeWorker;
+
+  try {
+    const worker = new Worker(new URL('../workers/browserRuntime.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    worker.onmessage = (event: MessageEvent<{
+      type: 'execute_result' | 'debug_result' | 'error';
+      jobId: string;
+      result?: ExecutionResult;
+      trace?: DebugTraceResult;
+      error?: string;
+    }>) => {
+      const data = event.data;
+      if (!data?.jobId) return;
+      const pending = pendingWorkerJobs.get(data.jobId);
+      if (!pending) return;
+      pendingWorkerJobs.delete(data.jobId);
+
+      if (data.type === 'execute_result' && pending.kind === 'execute' && data.result) {
+        pending.resolve(data.result);
+      } else if (data.type === 'debug_result' && pending.kind === 'debug' && data.trace) {
+        pending.resolve(data.trace);
+      } else {
+        pending.reject(new Error(data.error || 'Offline worker execution failed.'));
+      }
+    };
+    worker.onerror = (err) => {
+      runtimeWorker = null;
+      runtimeWorkerFailed = true;
+      for (const [id, pending] of pendingWorkerJobs.entries()) {
+        pendingWorkerJobs.delete(id);
+        if (pending.kind === 'execute') {
+          void executeInBrowserDirect(pending.request).then(pending.resolve, pending.reject);
+        } else {
+          void debugInBrowserDirect(pending.request).then(pending.resolve, pending.reject);
+        }
+      }
+      void err;
+    };
+    runtimeWorker = worker;
+    return worker;
+  } catch {
+    runtimeWorkerFailed = true;
+    return null;
+  }
+}
+
+export function cancelBrowserExecution(jobId: string): boolean {
+  const pending = pendingWorkerJobs.get(jobId);
+  if (!pending && !runtimeWorker) {
+    return false;
+  }
+  if (runtimeWorker) {
+    try {
+      runtimeWorker.terminate();
+    } catch {
+      // ignore termination failure
+    }
+    runtimeWorker = null;
+  }
+  for (const [id, job] of pendingWorkerJobs.entries()) {
+    pendingWorkerJobs.delete(id);
+    if (job.kind === 'execute') {
+      job.resolve(buildTerminatedExecutionResult(job.request));
+    } else {
+      job.resolve(buildTerminatedDebugTrace(job.request));
+    }
+  }
+  return Boolean(pending);
+}
+
 export async function executeInBrowser(request: ExecutionRequest): Promise<ExecutionResult> {
+  const worker = getOrCreateRuntimeWorker();
+  if (!worker) {
+    return executeInBrowserDirect(request);
+  }
+  return new Promise<ExecutionResult>((resolve, reject) => {
+    pendingWorkerJobs.set(request.jobId, { kind: 'execute', request, resolve, reject });
+    worker.postMessage({
+      type: 'execute',
+      jobId: request.jobId,
+      request,
+      origin: typeof window !== 'undefined' ? window.location.origin : undefined,
+    });
+  });
+}
+
+export async function executeInBrowserDirect(
+  request: ExecutionRequest,
+  origin?: string,
+): Promise<ExecutionResult> {
   const started = performance.now();
   const timeoutMs = Math.min(Math.max(request.timeoutMs || 10000, 1000), 30000);
 
@@ -774,7 +991,7 @@ export async function executeInBrowser(request: ExecutionRequest): Promise<Execu
   }
 
   if (request.languageId === 'python') {
-    const Sk = await ensureSkulpt();
+    const Sk = await ensureSkulpt(origin);
     let stdout = '';
     const stdinLines = (request.stdin ?? '').split(/\r?\n/);
 
@@ -853,6 +1070,25 @@ export async function executeInBrowser(request: ExecutionRequest): Promise<Execu
 }
 
 export async function debugInBrowser(request: ExecutionRequest): Promise<DebugTraceResult> {
+  const worker = getOrCreateRuntimeWorker();
+  if (!worker) {
+    return debugInBrowserDirect(request);
+  }
+  return new Promise<DebugTraceResult>((resolve, reject) => {
+    pendingWorkerJobs.set(request.jobId, { kind: 'debug', request, resolve, reject });
+    worker.postMessage({
+      type: 'debug',
+      jobId: request.jobId,
+      request,
+      origin: typeof window !== 'undefined' ? window.location.origin : undefined,
+    });
+  });
+}
+
+export async function debugInBrowserDirect(
+  request: ExecutionRequest,
+  origin?: string,
+): Promise<DebugTraceResult> {
   const started = performance.now();
   const timeoutMs = Math.min(Math.max(request.timeoutMs || 10000, 1000), 30000);
 
@@ -1031,7 +1267,7 @@ export async function debugInBrowser(request: ExecutionRequest): Promise<DebugTr
   }
 
   if (request.languageId === 'python') {
-    const Sk = await ensureSkulpt();
+    const Sk = await ensureSkulpt(origin);
     let stdout = '';
     const stdinLines = (request.stdin ?? '').split(/\r?\n/);
     const sourceLines = request.code.split('\n');

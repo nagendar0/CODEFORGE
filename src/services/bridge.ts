@@ -17,6 +17,7 @@ import {
   getClientAppVersion,
 } from '../utils/appVersion';
 import {
+  cancelBrowserExecution,
   debugInBrowser,
   executeInBrowser,
   getBrowserBuiltinRuntimes,
@@ -45,6 +46,7 @@ const DEFAULT_SETTINGS_FALLBACK: AppSettings = {
   tabSize: 4,
   wordWrap: false,
   autosave: false,
+  vimMode: false,
   defaultLanguage: 'cpp',
   defaultTimeoutMs: 10000,
   customPaths: {},
@@ -631,6 +633,9 @@ export const ideBridge = {
   },
 
   async stopExecution(jobId: string): Promise<boolean> {
+    if (cancelBrowserExecution(jobId)) {
+      return true;
+    }
     if (isTauriRuntime()) {
       return tauriInvoke<boolean>('stop_execution', { jobId });
     }

@@ -181,6 +181,7 @@ export interface AppSettings {
   tabSize: number;
   wordWrap: boolean;
   autosave: boolean;
+  vimMode?: boolean;
   defaultLanguage: string;
   defaultTimeoutMs: number;
   customPaths: Record<string, string>;

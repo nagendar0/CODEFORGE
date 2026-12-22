@@ -1494,3 +1494,311 @@ describe('Browser C++ Full Datatype & Language Extension Support (Offline)', () 
     expect(dbgRes.steps.every((s) => s.line >= 1 && s.line <= lineCount)).toBe(true);
   });
 });
+
+describe('Live Inline Syntax Diagnostics, Stress Tester, Vim Mode & Worker Cancellation', () => {
+  it('detects C/C++ and Python syntax issues inline without executing user code', async () => {
+    const { analyzeCodeDiagnostics } = await import('../src/utils/liveDiagnostics');
+
+    // Valid C++ with STL + infinite loop must return 0 errors immediately without hanging
+    const cleanInfiniteCpp = [
+      '#include <bits/stdc++.h>',
+      'using namespace std;',
+      'int main() {',
+      '  set<char> seen;',
+      '  while (true) { seen.insert(\'a\'); }',
+      '  return 0;',
+      '}',
+    ].join('\n');
+    expect(analyzeCodeDiagnostics('cpp', cleanInfiniteCpp)).toEqual([]);
+
+    // Missing semicolon in C++ should flag before running
+    const brokenCpp = [
+      '#include <iostream>',
+      'using namespace std;',
+      'int main() {',
+      '  int x = 5',
+      '  cout << x << endl;',
+      '  return 0;',
+      '}',
+    ].join('\n');
+    const cppErrors = analyzeCodeDiagnostics('cpp', brokenCpp);
+    expect(cppErrors.length).toBeGreaterThanOrEqual(1);
+    expect(cppErrors[0].severity).toBe('error');
+
+    // Unclosed brace in C++ reports opening line
+    const unclosedCpp = 'int main() {\n  int a = 1;\n';
+    const braceErrors = analyzeCodeDiagnostics('cpp', unclosedCpp);
+    expect(braceErrors.some((d) => d.message.includes("Unclosed '{'") && d.startLineNumber === 1)).toBe(true);
+
+    // Valid Python returns 0 diagnostics
+    const cleanPy = ['def solve(x):', '    if x > 0:', '        return x * 2', '    return 0'].join('\n');
+    expect(analyzeCodeDiagnostics('python', cleanPy)).toEqual([]);
+
+    // Missing colon & mixed tabs/spaces in Python
+    const brokenPy = ['def solve(x)', '\t  return x'].join('\n');
+    const pyErrors = analyzeCodeDiagnostics('python', brokenPy);
+    expect(pyErrors.some((d) => d.startLineNumber === 1 && d.message.includes('":"'))).toBe(true);
+    expect(pyErrors.some((d) => d.startLineNumber === 2 && d.message.includes('Mixed tabs and spaces'))).toBe(true);
+  });
+
+  it('generates deterministic stress inputs and discovers counterexamples against brute-force', async () => {
+    const {
+      compareStressOutputs,
+      generatePresetStressInput,
+      runStressTest,
+    } = await import('../src/utils/stressTest');
+    const { executeInBrowser } = await import('../src/utils/browserRuntime');
+
+    const a1 = generatePresetStressInput('array', 42, { maxN: 6, minVal: 1, maxVal: 50 });
+    const a2 = generatePresetStressInput('array', 42, { maxN: 6, minVal: 1, maxVal: 50 });
+    expect(a1).toBe(a2);
+
+    const treeInput = generatePresetStressInput('tree', 7, { maxN: 5, minVal: 1, maxVal: 5 });
+    const treeLines = treeInput.trim().split('\n');
+    const nTree = Number(treeLines[0]);
+    expect(treeLines.length).toBe(nTree);
+
+    expect(compareStressOutputs('10 \n', '10\n', true)).toBe(true);
+    expect(compareStressOutputs('10 \n', '10\n', false)).toBe(false);
+
+    const bruteCpp = [
+      '#include <iostream>',
+      'using namespace std;',
+      'int main() {',
+      '  int n; cin >> n;',
+      '  long long s = 0, x;',
+      '  for (int i = 0; i < n; i++) { cin >> x; s += x; }',
+      '  cout << s << endl;',
+      '  return 0;',
+      '}',
+    ].join('\n');
+
+    // Buggy target forgets last element when n > 1
+    const buggyCpp = [
+      '#include <iostream>',
+      'using namespace std;',
+      'int main() {',
+      '  int n; cin >> n;',
+      '  long long s = 0, x;',
+      '  for (int i = 0; i < n - 1; i++) { cin >> x; s += x; }',
+      '  cout << s << endl;',
+      '  return 0;',
+      '}',
+    ].join('\n');
+
+    const stressRes = await runStressTest({
+      targetLanguageId: 'cpp',
+      targetCode: buggyCpp,
+      bruteLanguageId: 'cpp',
+      bruteCode: bruteCpp,
+      generatorMode: 'preset',
+      generatorPreset: 'array',
+      presetOptions: { maxN: 6, minVal: 1, maxVal: 10 },
+      generatorLanguageId: 'python',
+      generatorCode: '',
+      iterations: 15,
+      startSeed: 10,
+      timeoutMs: 3000,
+      ignoreWhitespace: true,
+      executeProgram: executeInBrowser,
+    });
+
+    expect(stressRes.status).toBe('mismatch');
+    expect(stressRes.counterexample).not.toBeNull();
+    expect(stressRes.counterexample?.verdict).toBe('WA');
+    expect(stressRes.counterexample?.expectedOutput.trim()).not.toBe(
+      stressRes.counterexample?.actualOutput.trim(),
+    );
+
+    const acRes = await runStressTest({
+      targetLanguageId: 'cpp',
+      targetCode: bruteCpp,
+      bruteLanguageId: 'cpp',
+      bruteCode: bruteCpp,
+      generatorMode: 'preset',
+      generatorPreset: 'array',
+      presetOptions: { maxN: 5, minVal: 1, maxVal: 10 },
+      generatorLanguageId: 'python',
+      generatorCode: '',
+      iterations: 4,
+      startSeed: 1,
+      timeoutMs: 3000,
+      ignoreWhitespace: true,
+      executeProgram: executeInBrowser,
+    });
+    expect(acRes.status).toBe('passed');
+    expect(acRes.passed).toBe(4);
+  });
+
+  it('computes Vim motions, parses Ex commands, and persists vimMode in SQLite', async () => {
+    const { computeVimMotion, parseVimExCommand } = await import('../src/utils/monacoVim');
+    const lines = ['  int alpha = 10;', '  int beta = 20;', '', '  return 0;'];
+
+    expect(computeVimMotion(lines, { lineNumber: 1, column: 1 }, '^')).toEqual({
+      lineNumber: 1,
+      column: 3,
+    });
+    expect(computeVimMotion(lines, { lineNumber: 1, column: 3 }, 'w')).toEqual({
+      lineNumber: 1,
+      column: 7,
+    });
+    expect(computeVimMotion(lines, { lineNumber: 1, column: 1 }, 'G')).toEqual({
+      lineNumber: 4,
+      column: 3,
+    });
+    expect(computeVimMotion(lines, { lineNumber: 4, column: 3 }, 'gg')).toEqual({
+      lineNumber: 1,
+      column: 3,
+    });
+    expect(computeVimMotion(lines, { lineNumber: 1, column: 3 }, 'j', 2)).toEqual({
+      lineNumber: 3,
+      column: 1,
+    });
+
+    expect(parseVimExCommand(':w')).toEqual({ type: 'save' });
+    expect(parseVimExCommand(':run')).toEqual({ type: 'run' });
+    expect(parseVimExCommand(':42')).toEqual({ type: 'goto_line', line: 42 });
+    expect(parseVimExCommand('/needle')).toEqual({ type: 'search', pattern: 'needle' });
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeforge-vim-test-'));
+    const dbPath = path.join(tempDir, 'vim.db');
+    try {
+      const db1 = new CodeForgeDatabase(dbPath);
+      db1.updateSettings({ vimMode: true });
+      db1.close();
+
+      const db2 = new CodeForgeDatabase(dbPath);
+      expect(db2.getSettings().vimMode).toBe(true);
+      db2.close();
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles browser runtime cancellation gracefully when no worker is active', async () => {
+    const { cancelBrowserExecution } = await import('../src/utils/browserRuntime');
+    const { ideBridge } = await import('../src/services/bridge');
+
+    expect(cancelBrowserExecution('non-existent-job')).toBe(false);
+    expect(await ideBridge.stopExecution('non-existent-job')).toBe(false);
+  });
+});
+
+describe('C/C++ Offline Correctness Regressions (vs native gcc/g++)', () => {
+  it('matches native C/C++ numeric, formatting, and stdio behavior', async () => {
+    const { executeInBrowserDirect } = await import('../src/utils/browserRuntime');
+    const run = async (languageId: 'c' | 'cpp', code: string, stdin = '') => {
+      const res = await executeInBrowserDirect({
+        jobId: `reg-${Math.random().toString(36).slice(2, 8)}`,
+        languageId,
+        code,
+        stdin,
+        timeoutMs: 3000,
+      });
+      expect(res.status, res.compileOutput || res.stderr || res.errorMessage || '').toBe('succeeded');
+      return res.stdout;
+    };
+
+    // Negative integer division truncates toward zero & unsigned wraps modulo 2^32
+    expect(
+      await run('cpp', '#include <iostream>\nusing namespace std;\nint main(){ cout << (-7/2) << " " << (-5/3) << " " << (-7%2) << " " << (-5%3) << "\\n"; }'),
+    ).toBe('-3 -1 -1 -2\n');
+    expect(
+      await run('cpp', '#include <iostream>\nusing namespace std;\nint main(){ unsigned int x = 0; x -= 1; cout << x << "\\n"; }'),
+    ).toBe('4294967295\n');
+    expect(
+      await run('c', '#include <stdio.h>\n#include <stdlib.h>\nint main(){ div_t d = div(-7, 3); printf("%d %d\\n", d.quot, d.rem); return 0; }'),
+    ).toBe('-2 -1\n');
+
+    // printf preserves comma-spaces, %lld works in pure C, puts adds newline, scanf reads stdin
+    expect(
+      await run('c', '#include <stdio.h>\nint main(){ printf("%d, %d, %d\\n", 1, 2, 3); puts("a"); puts("b"); return 0; }'),
+    ).toBe('1, 2, 3\na\nb\n');
+    expect(
+      await run('c', '#include <stdio.h>\nint main(){ long long a = -9876543210LL; printf("%lld %i\\n", a, 7); return 0; }'),
+    ).toBe('-9876543210 7\n');
+    expect(
+      await run('c', '#include <stdio.h>\nint main(){ char s[20]; int x; scanf("%19s %d", s, &x); printf("%s:%d\\n", s, x); return 0; }', 'hello 42'),
+    ).toBe('hello:42\n');
+    expect(
+      await run('cpp', '#include <cstdio>\nint main(){ long long a, b; scanf("%lld %lld", &a, &b); printf("%lld\\n", a + b); return 0; }', '10000000000 20000000000'),
+    ).toBe('30000000000\n');
+
+    // boolalpha (with and without iomanip) and setprecision on integer-valued floats
+    expect(
+      await run('cpp', '#include <iostream>\nusing namespace std;\nint main(){ cout << boolalpha << true << " " << false << " " << noboolalpha << true << "\\n"; }'),
+    ).toBe('true false 1\n');
+    expect(
+      await run('cpp', '#include <iostream>\n#include <iomanip>\nusing namespace std;\nint main(){ cout << setprecision(3) << 100.0 << " " << 1.5 << " " << 0.12345 << "\\n"; }'),
+    ).toBe('100 1.5 0.123\n');
+
+    // cin ! operator, bool 1/0, double 0, and pure C math helpers
+    expect(
+      await run('cpp', '#include <iostream>\nusing namespace std;\nint main(){ int n; if (!(cin >> n)) { cout << "EOF\\n"; return 0; } cout << n << "\\n"; }', ''),
+    ).toBe('EOF\n');
+    expect(
+      await run('cpp', '#include <iostream>\nusing namespace std;\nint main(){ bool a, b; double d; cin >> a >> b >> d; cout << a << " " << b << " " << d << "\\n"; }', '1 0 0'),
+    ).toBe('1 0 0\n');
+    expect(
+      await run('c', '#include <stdio.h>\n#include <math.h>\nint main(){ printf("%d %d %d %d\\n", (int)round(2.6), (int)trunc(-3.7), (int)cbrt(27.0), (int)log2(8.0)); return 0; }'),
+    ).toBe('3 -3 3 3\n');
+  });
+
+  it('matches native C++ STL, structured bindings, lambdas, nested pairs, structs, and 2D init semantics', async () => {
+    const { executeInBrowserDirect } = await import('../src/utils/browserRuntime');
+    const run = async (code: string, stdin = '') => {
+      const res = await executeInBrowserDirect({
+        jobId: `reg-stl-${Math.random().toString(36).slice(2, 8)}`,
+        languageId: 'cpp',
+        code,
+        stdin,
+        timeoutMs: 3000,
+      });
+      expect(res.status, res.compileOutput || res.stderr || res.errorMessage || '').toBe('succeeded');
+      return res.stdout;
+    };
+
+    // Deep-copy value semantics for vector
+    expect(
+      await run('#include <iostream>\n#include <vector>\nusing namespace std;\nint main(){ vector<int> a = {1,2,3}; vector<int> b = a; b[0] = 99; cout << a[0] << " " << b[0] << "\\n"; }'),
+    ).toBe('1 99\n');
+
+    // Descending set/map with greater<T> and bounds
+    expect(
+      await run('#include <iostream>\n#include <set>\nusing namespace std;\nint main(){ set<int, greater<int>> s = {10,20,30,40}; cout << *s.lower_bound(25) << " " << *s.upper_bound(20) << "\\n"; }'),
+    ).toBe('20 10\n');
+
+    // Structured bindings by reference mutate original map
+    expect(
+      await run('#include <iostream>\n#include <map>\nusing namespace std;\nint main(){ map<int,int> m; m[1]=10; m[2]=20; for (auto &[k,v] : m) v *= 10; for (auto [k,v] : m) cout << k << ":" << v << " "; cout << "\\n"; }'),
+    ).toBe('1:100 2:200 \n');
+
+    // Lambda ternary return type inference
+    expect(
+      await run('#include <iostream>\nusing namespace std;\nint main(){ auto f = [](int a){ return a > 0 ? 10 : -10; }; cout << f(5) << " " << f(-3) << "\\n"; }'),
+    ).toBe('10 -10\n');
+
+    // Nested pair brace-init in vector::push_back and initializer list
+    expect(
+      await run('#include <iostream>\n#include <vector>\n#include <utility>\nusing namespace std;\nint main(){ vector<pair<int, pair<int,int>>> v = {{1,{2,3}}}; v.push_back({4,{5,6}}); cout << v[0].second.first << " " << v[1].second.second << "\\n"; }'),
+    ).toBe('2 6\n');
+
+    // Struct sort & local variable shadowing struct field
+    expect(
+      await run('#include <iostream>\n#include <vector>\n#include <algorithm>\nusing namespace std;\nstruct P { int x, y; };\nint main(){ vector<P> v = {{3,1},{1,2},{2,0}}; sort(v.begin(), v.end(), [](P a, P b){ return a.x < b.x; }); for (auto p : v) cout << p.x << "," << p.y << " "; cout << "\\n"; }'),
+    ).toBe('1,2 2,0 3,1 \n');
+    expect(
+      await run('#include <iostream>\nusing namespace std;\nstruct S { int x; int add(int v){ int x = 100; return x + v; } };\nint main(){ S s{5}; cout << s.add(3) << " " << s.x << "\\n"; }'),
+    ).toBe('103 5\n');
+
+    // 2D flat and partial array initializers
+    expect(
+      await run('#include <iostream>\nusing namespace std;\nint main(){ int a[2][3] = {1,2,3,4,5,6}; int b[2][3] = {{1},{4,5}}; cout << a[0][2] << " " << a[1][0] << " " << b[0][2] << " " << b[1][1] << " " << b[1][2] << "\\n"; }'),
+    ).toBe('3 4 0 5 0\n');
+
+    // bits/stdc++.h + labs/accumulate/sort template compatibility
+    expect(
+      await run('#include <bits/stdc++.h>\nusing namespace std;\nint main(){ vector<long long> v = {10000000000LL, 20000000000LL}; cout << accumulate(v.begin(), v.end(), 0LL) << " " << labs(-5L) << "\\n"; }'),
+    ).toBe('30000000000 5\n');
+  });
+});

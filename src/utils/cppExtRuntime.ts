@@ -75,6 +75,7 @@ export interface JscppRt {
   isPrimitiveType: (v: unknown) => boolean;
   isNumericType: (v: unknown) => boolean;
   isIntegerType: (v: unknown) => boolean;
+  isFloatType: (v: unknown) => boolean;
   isBoolType: (v: unknown) => boolean;
   isCharType: (v: unknown) => boolean;
   isStringType: (v: unknown) => boolean;
@@ -105,7 +106,111 @@ export interface CppStlRuntimeHelpers {
   ) => void;
 }
 
+const CORE_NUMERIC_PATCHED = Symbol('cf_core_numeric_patched');
+
+export function patchCoreNumericRuntime(rt: JscppRt): void {
+  const flagged = rt as JscppRt & { [CORE_NUMERIC_PATCHED]?: boolean };
+  if (flagged[CORE_NUMERIC_PATCHED]) return;
+  flagged[CORE_NUMERIC_PATCHED] = true;
+
+  const rtAny = rt as unknown as {
+    config: { limits: Record<string, { min: number; max: number }> };
+    booleanToNumber: (b: unknown) => number;
+    isUnsignedType: (t: JscppType) => boolean;
+    promoteNumeric: (t1: JscppType, t2: JscppType) => JscppType;
+    isIntegerType: (t: JscppType) => boolean;
+    ensureUnsigned: (type: JscppType, value: unknown) => number;
+    defaultValue: (type: JscppType, left?: boolean) => JscppVal;
+  };
+
+  // Fix JSCPP off-by-one unsigned wrap: period must be (max - min + 1), not (max - min)
+  const origEnsureUnsigned = rtAny.ensureUnsigned?.bind(rtAny);
+  if (typeof origEnsureUnsigned === 'function') {
+    rtAny.ensureUnsigned = function patchedEnsureUnsigned(type: JscppType, value: unknown): number {
+      let v = rtAny.booleanToNumber(value);
+      if (rtAny.isUnsignedType(type)) {
+        const name = type.name ?? '';
+        if (name.includes('long long')) {
+          if (v >= 0) return v;
+          const big = BigInt.asUintN(64, BigInt(Math.trunc(v)));
+          return Number(big);
+        }
+        const limit = rtAny.config?.limits?.[name];
+        if (limit) {
+          const period = limit.max - limit.min + 1;
+          if (v < limit.min) {
+            v += period * Math.ceil((limit.min - v) / period);
+          }
+          if (v > limit.max) {
+            v = ((v - limit.min) % period) + limit.min;
+          }
+        }
+      }
+      return v;
+    };
+  }
+
+  // Ensure primitive defaultValue is 0 (matches C++ zero-initialization for partial array initializers)
+  const origDefaultValue = rtAny.defaultValue?.bind(rtAny);
+  if (typeof origDefaultValue === 'function') {
+    rtAny.defaultValue = function patchedDefaultValue(type: JscppType, left = false): JscppVal {
+      if (type?.type === 'primitive') {
+        return rt.val(type, 0, left, true);
+      }
+      return origDefaultValue(type, left);
+    };
+  }
+
+  // Fix JSCPP integer division bug: C/C++ truncates toward zero (Math.trunc), NOT Math.floor
+  const fixDivHandler = (handlers: Record<string, Record<string, (...a: any[]) => any>> | undefined) => {
+    if (!handlers?.['o(/)']?.default) return;
+    const origDiv = handlers['o(/)'].default;
+    const fixedDiv = function patchedDiv(_rt: JscppRt, l: JscppVal, r: JscppVal) {
+      if (
+        l &&
+        r &&
+        _rt.isNumericType(l) &&
+        _rt.isNumericType(r) &&
+        rtAny.isIntegerType(l.t) &&
+        rtAny.isIntegerType(r.t)
+      ) {
+        const rv = rtAny.booleanToNumber(r.v);
+        if (rv === 0) {
+          _rt.raiseException('division by zero');
+        }
+        const lv = rtAny.booleanToNumber(l.v);
+        const ret = Math.trunc(lv / rv);
+        const rett = rtAny.promoteNumeric(l.t, r.t);
+        return _rt.val(rett, ret === 0 ? 0 : ret);
+      }
+      return origDiv(_rt, l, r);
+    };
+    handlers['o(/)'].default = fixedDiv;
+    if (handlers['o(/=)']?.default) {
+      handlers['o(/=)'] = {
+        default(_rt: JscppRt, l: JscppVal, r: JscppVal) {
+          const res = fixedDiv(_rt, l, r);
+          const assign = handlers['o(=)']?.default;
+          return assign ? assign(_rt, l, res) : res;
+        },
+      };
+    }
+  };
+
+  for (const entry of Object.values(rt.types)) {
+    if (entry?.handlers) {
+      fixDivHandler(entry.handlers as Record<string, Record<string, (...a: any[]) => any>>);
+    }
+  }
+  const globalEntry = (rt.types as Record<string, { handlers?: Record<string, Record<string, (...a: any[]) => any>> }>)['global'];
+  if (globalEntry?.handlers) {
+    fixDivHandler(globalEntry.handlers);
+  }
+}
+
 export function patch64BitLongLongRuntime(rt: JscppRt): void {
+  patchCoreNumericRuntime(rt);
+
   const origVal = rt.val;
   rt.val = function patchedVal(t: JscppType, v: unknown, left?: boolean, isInit?: boolean) {
     if (
@@ -138,16 +243,23 @@ export function patch64BitLongLongRuntime(rt: JscppRt): void {
     const isUnsigned = name.startsWith('unsigned');
     entry.handlers['o(<<)'] = {
       default(_rt: JscppRt, l: JscppVal, r: JscppVal) {
+        const shift = Math.trunc(Number(r.v));
+        if (shift < 0 || shift >= 64) return rt.val(l.t, 0);
         const lv = BigInt(Math.trunc(Number(l.v)));
-        const rv = BigInt(Math.max(0, Math.trunc(Number(r.v))));
+        const rv = BigInt(shift);
         const res = isUnsigned ? BigInt.asUintN(64, lv << rv) : BigInt.asIntN(64, lv << rv);
         return rt.val(l.t, Number(res));
       },
     };
     entry.handlers['o(>>)'] = {
       default(_rt: JscppRt, l: JscppVal, r: JscppVal) {
-        const lv = BigInt(Math.trunc(Number(l.v)));
-        const rv = BigInt(Math.max(0, Math.trunc(Number(r.v))));
+        const shift = Math.trunc(Number(r.v));
+        if (shift < 0 || shift >= 64) {
+          return rt.val(l.t, !isUnsigned && Number(l.v) < 0 ? -1 : 0);
+        }
+        const rawLv = BigInt(Math.trunc(Number(l.v)));
+        const lv = isUnsigned ? BigInt.asUintN(64, rawLv) : rawLv;
+        const rv = BigInt(shift);
         const res = lv >> rv;
         return rt.val(l.t, Number(res));
       },
@@ -282,14 +394,37 @@ export function registerStringstreamClass(
       (target.v as { __str: string }).__str = token;
       return self;
     }
-    if (rt.isPrimitiveType(target.t) && rt.isNumericType(target.t)) {
-      const parsed = rt.isIntegerType(target.t)
-        ? Number.parseInt(token, 10)
-        : Number.parseFloat(token);
-      if (Number.isNaN(parsed)) {
+    if (rt.isPrimitiveType(target.t) && rt.isBoolType(target.t)) {
+      const m = /^(true|false|1|0)/i.exec(token);
+      if (!m) {
+        state.__buf = trimmed;
         state.__fail = true;
         return self;
       }
+      state.__buf = trimmed.slice(m[0].length);
+      state.__fail = false;
+      target.v = m[0] === '1' || m[0].toLowerCase() === 'true' ? 1 : 0;
+      return self;
+    }
+    if (rt.isPrimitiveType(target.t) && rt.isNumericType(target.t)) {
+      const numRe = rt.isIntegerType(target.t)
+        ? /^[-+]?\d+/
+        : /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/;
+      const m = numRe.exec(token);
+      if (!m) {
+        state.__buf = trimmed;
+        state.__fail = true;
+        return self;
+      }
+      const parsed = rt.isIntegerType(target.t)
+        ? Number.parseInt(m[0], 10)
+        : Number.parseFloat(m[0]);
+      if (Number.isNaN(parsed)) {
+        state.__buf = trimmed;
+        state.__fail = true;
+        return self;
+      }
+      state.__buf = trimmed.slice(m[0].length);
       state.__fail = false;
       target.v = parsed;
       return self;
@@ -1002,6 +1137,123 @@ export function registerExtensionGlobals(rt: JscppRt, h: CppStlRuntimeHelpers): 
       },
       'global',
       '__cf_zero_arr',
+      ['?'],
+      rt.voidTypeLiteral,
+    );
+  }
+  const hasGlobal = (name: string): boolean => {
+    if (name in gVars) return true;
+    const gHandlers = rt.types['global']?.handlers;
+    return Boolean(gHandlers && name in gHandlers);
+  };
+  // Missing math helpers
+  if (!hasGlobal('round')) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, x: JscppVal) => {
+        const v = Number(x.v);
+        return rt.val(rt.doubleTypeLiteral, v >= 0 ? Math.floor(v + 0.5) : Math.ceil(v - 0.5));
+      },
+      'global',
+      'round',
+      [rt.doubleTypeLiteral],
+      rt.doubleTypeLiteral,
+    );
+  }
+  if (!hasGlobal('trunc')) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.doubleTypeLiteral, Math.trunc(Number(x.v))),
+      'global',
+      'trunc',
+      [rt.doubleTypeLiteral],
+      rt.doubleTypeLiteral,
+    );
+  }
+  if (!hasGlobal('cbrt')) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.doubleTypeLiteral, Math.cbrt(Number(x.v))),
+      'global',
+      'cbrt',
+      [rt.doubleTypeLiteral],
+      rt.doubleTypeLiteral,
+    );
+  }
+  if (!hasGlobal('log2')) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, x: JscppVal) => rt.val(rt.doubleTypeLiteral, Math.log2(Number(x.v))),
+      'global',
+      'log2',
+      [rt.doubleTypeLiteral],
+      rt.doubleTypeLiteral,
+    );
+  }
+  if (!hasGlobal('hypot')) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, x: JscppVal, y: JscppVal) =>
+        rt.val(rt.doubleTypeLiteral, Math.hypot(Number(x.v), Number(y.v))),
+      'global',
+      'hypot',
+      [rt.doubleTypeLiteral, rt.doubleTypeLiteral],
+      rt.doubleTypeLiteral,
+    );
+  }
+  if (!hasGlobal('fmod')) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, x: JscppVal, y: JscppVal) =>
+        rt.val(rt.doubleTypeLiteral, Number(x.v) % Number(y.v)),
+      'global',
+      'fmod',
+      [rt.doubleTypeLiteral, rt.doubleTypeLiteral],
+      rt.doubleTypeLiteral,
+    );
+  }
+  if (!hasGlobal('llabs')) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, x: JscppVal) =>
+        rt.val(rt.primitiveType('long long'), Math.abs(Number(x.v))),
+      'global',
+      'llabs',
+      [rt.primitiveType('long long')],
+      rt.primitiveType('long long'),
+    );
+  }
+  if (!hasGlobal('labs')) {
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, x: JscppVal) =>
+        rt.val(rt.longTypeLiteral, Math.abs(Number(x.v))),
+      'global',
+      'labs',
+      [rt.longTypeLiteral],
+      rt.longTypeLiteral,
+    );
+  }
+  // Ensure `memset` is available for C/C++ arrays
+  if (!hasGlobal('memset')) {
+    const fillWalk = (node: JscppVal, byteVal: number) => {
+      if (!node || typeof node !== 'object') return;
+      if (rt.isArrayType(node) && Array.isArray((node.v as { target?: JscppVal[] })?.target)) {
+        for (const elem of (node.v as { target: JscppVal[] }).target) {
+          fillWalk(elem, byteVal);
+        }
+        return;
+      }
+      if (rt.isPrimitiveType(node)) {
+        const b = byteVal & 0xff;
+        if (b === 0) node.v = 0;
+        else if (b === 0xff && !rt.isCharType(node.t)) node.v = -1;
+        else if (rt.isCharType(node.t)) node.v = b;
+        else {
+          const repeated = ((b << 24) | (b << 16) | (b << 8) | b) | 0;
+          node.v = repeated;
+        }
+      }
+    };
+    rt.regFunc(
+      (_rt: JscppRt, _this: unknown, dst: JscppVal, val: JscppVal) => {
+        fillWalk(dst, Number(val.v));
+        return dst;
+      },
+      'global',
+      'memset',
       ['?'],
       rt.voidTypeLiteral,
     );

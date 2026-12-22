@@ -1,7 +1,8 @@
-import { memo, useEffect, useRef, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import type * as monacoType from 'monaco-editor';
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   CircleDot,
@@ -27,7 +28,9 @@ import type {
   LanguageDefinition,
 } from '../../types/ide';
 import { resolveEditorFontStack } from '../../utils/editorFonts';
+import { analyzeCodeDiagnostics, type LiveDiagnostic } from '../../utils/liveDiagnostics';
 import { ensureMonacoOfflineConfigured } from '../../utils/monacoSetup';
+import { attachMonacoVim, type VimStatusState } from '../../utils/monacoVim';
 import { ErrorBoundary } from '../ErrorBoundary';
 
 ensureMonacoOfflineConfigured();
@@ -67,6 +70,7 @@ interface CodeEditorPaneProps {
   onChangeDebugSpeed?: (ms: number) => void;
   onSelectDebugStep?: (stepIndex: number) => void;
   onExitDebug?: () => void;
+  onToggleVimMode?: () => void;
 }
 
 const DEBUG_SPEED_PRESETS = [
@@ -111,6 +115,7 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   onChangeDebugSpeed,
   onSelectDebugStep,
   onExitDebug,
+  onToggleVimMode,
 }: CodeEditorPaneProps) {
   const editorRef = useRef<monacoType.editor.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<typeof monacoType | null>(null);
@@ -121,6 +126,14 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   const prevDebugTabRef = useRef<string>(activeTabId);
   const glideBeamRef = useRef<HTMLDivElement | null>(null);
   const activeSafeLineRef = useRef<number | null>(null);
+  const [diagnostics, setDiagnostics] = useState<LiveDiagnostic[]>([]);
+  const [editorMountedTick, setEditorMountedTick] = useState(0);
+  const [vimStatus, setVimStatus] = useState<VimStatusState>({
+    mode: 'NORMAL',
+    commandBuffer: '',
+    countBuffer: '',
+    statusNote: '',
+  });
 
   const onToggleBreakpointRef = useRef(onToggleBreakpoint);
   onToggleBreakpointRef.current = onToggleBreakpoint;
@@ -187,6 +200,49 @@ export const CodeEditorPane = memo(function CodeEditorPane({
       monacoInstance.editor.setTheme(monacoTheme);
     }
   }, [monacoTheme]);
+
+  // Attach or detach Vim modal keybindings
+  useEffect(() => {
+    const editor = editorRef.current;
+    const monacoInstance = monacoRef.current;
+    if (!editor || !monacoInstance || !settings.vimMode) {
+      return;
+    }
+    return attachMonacoVim(editor, monacoInstance, {
+      onStatusChange: (status) => setVimStatus(status),
+      onSave: () => onSaveRef.current(),
+      onRun: () => onRunShortcutRef.current(),
+    });
+  }, [settings.vimMode, editorMountedTick]);
+
+  // Live inline syntax diagnostics (debounced, parse-only, never executes user code)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const next = analyzeCodeDiagnostics(language.id, code);
+      setDiagnostics(next);
+      const editor = editorRef.current;
+      const monacoInstance = monacoRef.current;
+      const model = editor?.getModel();
+      if (model && monacoInstance) {
+        monacoInstance.editor.setModelMarkers(
+          model,
+          'codeforge-diagnostics',
+          next.map((d) => ({
+            startLineNumber: d.startLineNumber,
+            startColumn: d.startColumn,
+            endLineNumber: d.endLineNumber,
+            endColumn: d.endColumn,
+            message: d.message,
+            severity:
+              d.severity === 'warning'
+                ? monacoInstance.MarkerSeverity.Warning
+                : monacoInstance.MarkerSeverity.Error,
+          })),
+        );
+      }
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [code, language.id, activeTabId, editorMountedTick]);
 
   useEffect(() => {
     const editor = editorRef.current;
@@ -336,6 +392,28 @@ export const CodeEditorPane = memo(function CodeEditorPane({
     editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyS, () => {
       onSaveRef.current();
     });
+
+    setEditorMountedTick((t) => t + 1);
+  };
+
+  const handleJumpToNextDiagnostic = () => {
+    const editor = editorRef.current;
+    if (!editor || diagnostics.length === 0) return;
+    const pos = editor.getPosition();
+    const curLine = pos?.lineNumber ?? 1;
+    const curCol = pos?.column ?? 1;
+    const nextDiag =
+      diagnostics.find(
+        (d) =>
+          d.startLineNumber > curLine ||
+          (d.startLineNumber === curLine && d.startColumn > curCol),
+      ) ?? diagnostics[0];
+    editor.setPosition({
+      lineNumber: nextDiag.startLineNumber,
+      column: nextDiag.startColumn,
+    });
+    editor.revealLineInCenter(nextDiag.startLineNumber);
+    editor.focus();
   };
 
   const handleFormat = () => {
@@ -445,6 +523,19 @@ export const CodeEditorPane = memo(function CodeEditorPane({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {diagnostics.length > 0 && (
+            <button
+              type="button"
+              onClick={handleJumpToNextDiagnostic}
+              title={`Line ${diagnostics[0].startLineNumber}: ${diagnostics[0].message} (Click to jump)`}
+              className="flex items-center gap-1 px-2 py-1 text-xs font-mono rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 transition-colors whitespace-nowrap shrink-0"
+            >
+              <AlertTriangle className="w-3 h-3 shrink-0" />
+              <span>
+                {diagnostics.length} {diagnostics.length === 1 ? 'issue' : 'issues'}
+              </span>
+            </button>
+          )}
           {breakpoints.length > 0 && (
             <button
               type="button"
@@ -455,6 +546,20 @@ export const CodeEditorPane = memo(function CodeEditorPane({
               <CircleDot className="w-3 h-3" />
               <span>{breakpoints.length} BP</span>
               <X className="w-3 h-3" />
+            </button>
+          )}
+          {onToggleVimMode && (
+            <button
+              type="button"
+              onClick={onToggleVimMode}
+              title={settings.vimMode ? 'Disable Vim keybindings' : 'Enable Vim keybindings'}
+              className={`px-2 py-1 text-[11px] font-mono font-semibold rounded border transition-colors whitespace-nowrap shrink-0 ${
+                settings.vimMode
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25'
+                  : 'border-[var(--cf-border)] bg-[var(--cf-bg-app)]/60 text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)]'
+              }`}
+            >
+              VIM
             </button>
           )}
           {language.supportsFormatting && (
@@ -706,6 +811,43 @@ export const CodeEditorPane = memo(function CodeEditorPane({
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Vim Mode Status Strip */}
+      {settings.vimMode && (
+        <div className="flex items-center justify-between gap-3 px-3 py-1 border-t border-[var(--cf-border)] bg-[var(--cf-bg-app)] text-[11px] font-mono shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`px-1.5 py-0.5 rounded font-bold tracking-wide ${
+                vimStatus.mode === 'INSERT'
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                  : vimStatus.mode === 'VISUAL'
+                    ? 'bg-purple-500/20 text-purple-300 border border-purple-500/40'
+                    : vimStatus.mode === 'COMMAND'
+                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                      : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+              }`}
+            >
+              -- {vimStatus.mode} --
+            </span>
+            {vimStatus.commandBuffer && (
+              <span className="text-amber-300 font-semibold truncate">
+                {vimStatus.commandBuffer}
+              </span>
+            )}
+            {vimStatus.countBuffer && !vimStatus.commandBuffer && (
+              <span className="text-[var(--cf-text-muted)]">{vimStatus.countBuffer}</span>
+            )}
+            {vimStatus.statusNote && (
+              <span className="text-[var(--cf-text-muted)] truncate">
+                {vimStatus.statusNote}
+              </span>
+            )}
+          </div>
+          <span className="text-[10px] text-[var(--cf-text-muted)] hidden sm:inline">
+            :w save · :run execute · :&lt;line&gt; jump · /search · Esc normal
+          </span>
         </div>
       )}
 

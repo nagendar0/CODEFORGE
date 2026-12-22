@@ -3,13 +3,16 @@ import {
   ArrowUpCircle,
   CheckCircle2,
   Code2,
+  Command,
   Download,
   FolderCode,
   Settings,
+  Swords,
   Terminal,
   X,
 } from 'lucide-react';
 import { CodeEditorPane } from './components/Editor/CodeEditorPane';
+import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette/CommandPalette';
 import { FontSelector } from './components/FontSelector/FontSelector';
 import { InputPanel } from './components/InputPanel/InputPanel';
 import { LandingPage } from './components/Landing/LandingPage';
@@ -18,6 +21,11 @@ import { OutputPanel } from './components/OutputPanel/OutputPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsModal } from './components/Settings/SettingsModal';
 import { SnippetDrawer } from './components/SnippetManager/SnippetDrawer';
+import {
+  StressTestModal,
+  createInitialStressDraft,
+  type StressDraftState,
+} from './components/StressTester/StressTestModal';
 import { TimerBar } from './components/Timer/TimerBar';
 import { BottomToolbar } from './components/Toolbar/BottomToolbar';
 import { LANGUAGE_MAP, LANGUAGES } from './data/languages';
@@ -64,6 +72,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   tabSize: 4,
   wordWrap: false,
   autosave: false,
+  vimMode: false,
   defaultLanguage: 'cpp',
   defaultTimeoutMs: 10000,
   customPaths: {},
@@ -239,6 +248,11 @@ export default function App() {
 
   // Drawers / Modals
   const [snippetsOpen, setSnippetsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [stressModalOpen, setStressModalOpen] = useState(false);
+  const [stressDraft, setStressDraft] = useState<StressDraftState>(() =>
+    createInitialStressDraft('cpp'),
+  );
   const [settingsModal, setSettingsModal] = useState<{
     open: boolean;
     tab: 'settings' | 'runtimes' | 'updates';
@@ -789,6 +803,7 @@ export default function App() {
     const targetTabId = activeTab.id;
     const jobId = `dbg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setIsDebugging(true);
+    setActiveJobId(jobId);
     setIsDebugPlaying(false);
     setOutputCollapsed(false);
 
@@ -846,6 +861,7 @@ export default function App() {
       setDebugStepByTab((prev) => ({ ...prev, [targetTabId]: 0 }));
     } finally {
       setIsDebugging(false);
+      setActiveJobId(null);
     }
   }, [
     isRunning,
@@ -1686,6 +1702,264 @@ export default function App() {
     void loadBackendData(true);
   }, [loadBackendData]);
 
+  const handleToggleVimMode = useCallback(async () => {
+    const nextSettings: AppSettings = { ...settings, vimMode: !settings.vimMode };
+    setSettings(nextSettings);
+    persistCachedSettings(nextSettings);
+    try {
+      const saved = await ideBridge.saveSettings(nextSettings);
+      setSettings(saved);
+      persistCachedSettings(saved);
+    } catch {
+      // local cache already updated
+    }
+  }, [settings]);
+
+  const handleOpenStressTester = useCallback(() => {
+    setStressModalOpen(true);
+  }, []);
+
+  const handleLoadCounterexampleInput = useCallback(
+    (inputText: string) => {
+      updateTabById(activeTabIdRef.current, (t) => ({
+        ...t,
+        inputMode: 'stdin',
+        stdin: inputText,
+      }));
+    },
+    [updateTabById],
+  );
+
+  const handleAddCounterexampleTestCase = useCallback(
+    (inputText: string, expectedOutput: string, label: string) => {
+      updateTabById(activeTabIdRef.current, (t) => {
+        const existing = t.testCases ?? [];
+        const newCase: TestCaseItem = {
+          id: `case-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: label,
+          stdin: inputText,
+          expectedOutput,
+        };
+        return {
+          ...t,
+          inputMode: 'testcases',
+          testCases: [...existing, newCase],
+        };
+      });
+    },
+    [updateTabById],
+  );
+
+  // Global Command Palette shortcut (Ctrl/Cmd + K or Ctrl/Cmd + Shift + P)
+  useEffect(() => {
+    if (viewMode !== 'ide') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const isCmdOrCtrl = e.ctrlKey || e.metaKey;
+      if (!isCmdOrCtrl) return;
+      if (e.key.toLowerCase() === 'k' || (e.shiftKey && e.key.toLowerCase() === 'p')) {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [viewMode]);
+
+  const commandPaletteActions = useMemo<CommandPaletteAction[]>(() => {
+    const base: CommandPaletteAction[] = [
+      {
+        id: 'run-code',
+        title: 'Run Code',
+        subtitle: `Execute active ${activeLanguage.name} buffer`,
+        category: 'Execution',
+        shortcut: 'Ctrl+Enter',
+        keywords: ['execute', 'compile', 'start'],
+        run: () => void handleRun(),
+      },
+      {
+        id: 'debug-code',
+        title: 'Step-by-Step Debug Trace',
+        subtitle: 'Inspect line-by-line execution, variables, and call stack',
+        category: 'Execution',
+        keywords: ['debugger', 'step', 'breakpoints'],
+        run: () => void handleDebug(),
+      },
+      ...(isRunning || isDebugging
+        ? [
+            {
+              id: 'stop-exec',
+              title: 'Stop Active Execution',
+              subtitle: 'Terminate running worker or process immediately',
+              category: 'Execution',
+              keywords: ['cancel', 'abort', 'kill'],
+              run: () => void handleStop(),
+            },
+          ]
+        : []),
+      {
+        id: 'run-test-cases',
+        title: 'Run All Test Cases',
+        subtitle: `Execute ${activeTab.testCases?.length ?? 0} saved test case(s)`,
+        category: 'Execution',
+        keywords: ['tests', 'judge', 'verify'],
+        run: () => {
+          handleChangeInputMode('testcases');
+          void handleRunTestCases();
+        },
+      },
+      {
+        id: 'open-stress-tester',
+        title: 'Open Stress Tester (Counterexample Finder)',
+        subtitle: 'Run target vs brute-force reference across randomized inputs',
+        category: 'Tools',
+        keywords: ['competitive', 'generator', 'random', 'brute', 'hack'],
+        run: handleOpenStressTester,
+      },
+      {
+        id: 'toggle-vim',
+        title: settings.vimMode ? 'Disable Vim Keybindings' : 'Enable Vim Keybindings',
+        subtitle: settings.vimMode
+          ? 'Currently ON (Normal / Insert / Visual / :)'
+          : 'Switch editor to modal Vim motions & commands',
+        category: 'Editor',
+        keywords: ['vim', 'modal', 'keybindings', 'hjkl'],
+        run: () => void handleToggleVimMode(),
+      },
+      {
+        id: 'toggle-fullscreen',
+        title: isFullscreenEditor ? 'Exit Fullscreen Editor' : 'Fullscreen Editor',
+        category: 'View',
+        keywords: ['zen', 'focus', 'maximize'],
+        run: handleToggleFullscreen,
+      },
+      {
+        id: 'new-tab',
+        title: 'New Editor Tab',
+        category: 'Workspace',
+        keywords: ['tab', 'file', 'create'],
+        run: handleAddTabAction,
+      },
+      ...(tabs.length > 1
+        ? [
+            {
+              id: 'close-tab',
+              title: 'Close Active Tab',
+              category: 'Workspace',
+              run: () => handleCloseTab(activeTab.id),
+            },
+          ]
+        : []),
+      {
+        id: 'save-snippet',
+        title: 'Save Snippet',
+        shortcut: 'Ctrl+S',
+        category: 'Workspace',
+        keywords: ['bookmark', 'library'],
+        run: () => void handleSaveShortcut(),
+      },
+      {
+        id: 'open-snippets',
+        title: 'Open Code Snippets & Templates',
+        category: 'Workspace',
+        keywords: ['drawer', 'templates', 'saved'],
+        run: handleOpenSnippets,
+      },
+      {
+        id: 'reset-code',
+        title: 'Reset Active Tab to Starter Template',
+        category: 'Editor',
+        run: handleReset,
+      },
+      ...(activeTab.breakpoints && activeTab.breakpoints.length > 0
+        ? [
+            {
+              id: 'clear-breakpoints',
+              title: `Clear All Breakpoints (${activeTab.breakpoints.length})`,
+              category: 'Execution',
+              run: handleClearBreakpoints,
+            },
+          ]
+        : []),
+      {
+        id: 'open-settings',
+        title: 'Open Editor & Storage Settings',
+        category: 'Settings',
+        keywords: ['font', 'theme', 'preferences'],
+        run: () => setSettingsModal({ open: true, tab: 'settings' }),
+      },
+      {
+        id: 'open-runtimes',
+        title: 'Inspect & Install Language Runtimes',
+        category: 'Settings',
+        keywords: ['compiler', 'gcc', 'python', 'offline'],
+        run: openRuntimesModal,
+      },
+      {
+        id: 'check-updates',
+        title: 'Check for App Updates',
+        category: 'Settings',
+        run: () => {
+          setSettingsModal({ open: true, tab: 'updates' });
+          void handleCheckForUpdates();
+        },
+      },
+      ...(['dark', 'midnight', 'high-contrast', 'light'] as const).map((themeOpt) => ({
+        id: `theme-${themeOpt}`,
+        title: `Switch Theme: ${themeOpt.replace('-', ' ')}`,
+        category: 'Theme',
+        keywords: ['color', 'appearance'],
+        run: async () => {
+          const nextSettings = { ...settings, theme: themeOpt };
+          setSettings(nextSettings);
+          persistCachedSettings(nextSettings);
+          try {
+            const saved = await ideBridge.saveSettings(nextSettings);
+            setSettings(saved);
+            persistCachedSettings(saved);
+          } catch {
+            // local cache updated
+          }
+        },
+      })),
+      ...LANGUAGES.map((lang) => ({
+        id: `lang-${lang.id}`,
+        title: `Switch Language: ${lang.name}`,
+        subtitle: lang.runtimeLabel,
+        category: 'Language',
+        keywords: [lang.id, lang.shortName, ...lang.aliases],
+        run: () => void handleSelectLanguage(lang.id),
+      })),
+    ];
+    return base;
+  }, [
+    activeLanguage.name,
+    activeTab.id,
+    activeTab.breakpoints,
+    activeTab.testCases?.length,
+    tabs.length,
+    isRunning,
+    isDebugging,
+    isFullscreenEditor,
+    settings,
+    handleRun,
+    handleDebug,
+    handleStop,
+    handleChangeInputMode,
+    handleRunTestCases,
+    handleOpenStressTester,
+    handleToggleVimMode,
+    handleToggleFullscreen,
+    handleAddTabAction,
+    handleCloseTab,
+    handleSaveShortcut,
+    handleOpenSnippets,
+    handleReset,
+    handleClearBreakpoints,
+    openRuntimesModal,
+    handleCheckForUpdates,
+    handleSelectLanguage,
+  ]);
+
   const languageSelectorElement = useMemo(
     () => (
       <LanguageSelector
@@ -1767,6 +2041,29 @@ export default function App() {
         </div>
 
         <nav className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            title="Command Palette (Ctrl/Cmd + K)"
+            className="flex items-center gap-1.5 px-2 py-1 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)]/70 text-xs font-medium text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)] hover:bg-[var(--cf-bg-elevated)] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Command className="w-3.5 h-3.5 text-sky-400" />
+            <span className="hidden md:inline">Commands</span>
+            <kbd className="hidden lg:inline px-1 py-0.2 text-[10px] font-mono rounded bg-[var(--cf-bg-panel)] border border-[var(--cf-border)]">
+              Ctrl+K
+            </kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenStressTester}
+            title="Competitive Programming Stress Tester"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium text-amber-300 hover:text-amber-200 hover:bg-amber-500/10 border border-amber-500/30 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Swords className="w-3.5 h-3.5" />
+            <span>Stress Test</span>
+          </button>
+
           <FontSelector
             fontFamily={settings.fontFamily}
             onSelectFont={handleSelectFontFamily}
@@ -2007,6 +2304,7 @@ export default function App() {
             onChangeDebugSpeed={handleChangeDebugSpeed}
             onSelectDebugStep={handleSelectDebugStep}
             onExitDebug={handleExitDebug}
+            onToggleVimMode={() => void handleToggleVimMode()}
           />
         </section>
 
@@ -2062,6 +2360,7 @@ export default function App() {
                 onUpdateTestCase={handleUpdateTestCase}
                 onDeleteTestCase={handleDeleteTestCase}
                 onRunTestCases={handleRunTestCases}
+                onOpenStressTester={handleOpenStressTester}
               />
             </div>
 
@@ -2354,6 +2653,25 @@ export default function App() {
           setSystemInfo(info);
           return cleaned;
         }}
+      />
+
+      {/* Competitive Programming Stress Tester */}
+      <StressTestModal
+        open={stressModalOpen}
+        tabs={tabs}
+        activeTabId={activeTab.id}
+        draft={stressDraft}
+        onChangeDraft={setStressDraft}
+        onClose={() => setStressModalOpen(false)}
+        onLoadCounterexampleInput={handleLoadCounterexampleInput}
+        onAddCounterexampleTestCase={handleAddCounterexampleTestCase}
+      />
+
+      {/* Keyboard-First Command Palette (Ctrl/Cmd+K) */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        actions={commandPaletteActions}
+        onClose={() => setCommandPaletteOpen(false)}
       />
     </div>
   );

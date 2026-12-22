@@ -156,7 +156,7 @@ export const BottomToolbar = memo(function BottomToolbar({
           <span>Save Snippet</span>
         </button>
 
-        {isRunning && (
+        {(isRunning || isDebugging) && (
           <button
             type="button"
             onClick={onStop}

@@ -10,6 +10,7 @@ import {
   Loader2,
   Play,
   Plus,
+  Swords,
   Trash2,
   XCircle,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ interface InputPanelProps {
   onUpdateTestCase?: (caseId: string, patch: Partial<TestCaseItem>) => void;
   onDeleteTestCase?: (caseId: string) => void;
   onRunTestCases?: () => void;
+  onOpenStressTester?: () => void;
 }
 
 export const InputPanel = memo(function InputPanel({
@@ -51,6 +53,7 @@ export const InputPanel = memo(function InputPanel({
   onUpdateTestCase,
   onDeleteTestCase,
   onRunTestCases,
+  onOpenStressTester,
 }: InputPanelProps) {
   const resultMap = new Map(testCaseResults.map((r) => [r.caseId, r]));
   const passedCount = testCaseResults.filter((r) => r.passed).length;
@@ -141,6 +144,17 @@ export const InputPanel = memo(function InputPanel({
             >
               <Plus className="w-3 h-3" />
               <span>Add Case</span>
+            </button>
+          )}
+          {!collapsed && inputMode === 'testcases' && onOpenStressTester && (
+            <button
+              type="button"
+              onClick={onOpenStressTester}
+              title="Open randomized brute-force stress tester"
+              className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Swords className="w-3 h-3" />
+              <span>Stress</span>
             </button>
           )}
           {!collapsed && inputMode === 'testcases' && onRunTestCases && (
