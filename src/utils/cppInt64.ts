@@ -507,6 +507,23 @@ export function installExactInt64Runtime(rt: JscppRt): void {
     wrappedHandlerObjs.add(entry.handlers);
     const h = entry.handlers;
 
+    const isFloatName = (t: JscppType | undefined): boolean => {
+      if (!t || t.type !== 'primitive' || !t.name) return false;
+      return t.name === 'float' || t.name === 'double' || t.name === 'long double';
+    };
+    const isUnsigned32Name = (t: JscppType | undefined): boolean => {
+      if (!t || t.type !== 'primitive' || !t.name) return false;
+      return t.name === 'unsigned int' || t.name === 'unsigned long';
+    };
+
+    const isGenuineUnsigned32 = (val: JscppVal | undefined): boolean => {
+      if (!val || !isUnsigned32Name(val.t) || typeof val.v !== 'number') return false;
+      // JSCPP 2.0.9 types all DecimalConstant literals as `unsigned int` (with left: false).
+      // Treat non-lvalue values in [0, INT32_MAX] as signed `int` per C++ literal rules.
+      if (!val.left && val.v >= 0 && val.v <= 0x7fffffff) return false;
+      return true;
+    };
+
     for (const op of ['+', '-', '*', '/', '%', '&', '|', '^', '==', '!=', '<', '<=', '>', '>=']) {
       const origOp = h[`o(${op})`]?.default;
       if (!origOp) continue;
@@ -514,6 +531,26 @@ export function installExactInt64Runtime(rt: JscppRt): void {
         if (r && (is64BitType(r.t) || is64BitType(l?.t))) {
           const res = eval64Binary(op, l, r);
           if (res) return res;
+        }
+        if (
+          r &&
+          (op === '==' || op === '!=' || op === '<' || op === '<=' || op === '>' || op === '>=') &&
+          !isFloatName(l?.t) &&
+          !isFloatName(r?.t) &&
+          (isGenuineUnsigned32(l) || isGenuineUnsigned32(r)) &&
+          typeof l?.v === 'number' &&
+          typeof r?.v === 'number'
+        ) {
+          const lv = l.v >>> 0;
+          const rv = r.v >>> 0;
+          let cmp = false;
+          if (op === '==') cmp = lv === rv;
+          else if (op === '!=') cmp = lv !== rv;
+          else if (op === '<') cmp = lv < rv;
+          else if (op === '<=') cmp = lv <= rv;
+          else if (op === '>') cmp = lv > rv;
+          else if (op === '>=') cmp = lv >= rv;
+          return rt.val(rt.boolTypeLiteral, cmp ? 1 : 0);
         }
         return origOp(_rt, l, r);
       };
@@ -523,6 +560,11 @@ export function installExactInt64Runtime(rt: JscppRt): void {
       const origShift = h[`o(${shiftOp})`]?.default;
       if (!origShift) continue;
       h[`o(${shiftOp})`].default = function wrappedSmallShift(_rt: JscppRt, l: JscppVal, r: JscppVal) {
+        const shiftVal = r && typeof r.v === 'bigint' ? Number(r.v) : typeof r?.v === 'number' ? r.v : null;
+        if (shiftOp === '>>' && isUnsigned32Name(l?.t) && typeof l?.v === 'number' && shiftVal !== null) {
+          const out = shiftVal < 0 || shiftVal >= 32 ? 0 : ((l.v >>> 0) >>> shiftVal) >>> 0;
+          return rt.val(l.t, out);
+        }
         if (r && typeof r.v === 'bigint') {
           return origShift(_rt, l, rt.val(rt.intTypeLiteral, Number(r.v)));
         }

@@ -2603,6 +2603,93 @@ int main() {
       g.document = prevDocument;
     }
   });
+
+  it('matches native Python sys.stdin APIs and native C++ unsigned 32-bit comparison/shift', async () => {
+    const skulptMainPath = path.resolve(process.cwd(), 'public/runtimes/skulpt.min.js');
+    const skulptStdlibPath = path.resolve(process.cwd(), 'public/runtimes/skulpt-stdlib.js');
+    const g = globalThis as unknown as {
+      Sk?: unknown;
+      window?: typeof globalThis;
+      document?: { getElementById?: () => null };
+    };
+    const prevSk = g.Sk;
+    const prevWindow = g.window;
+    const prevDocument = g.document;
+    try {
+      if (!g.window) g.window = globalThis;
+      if (!g.document) g.document = { getElementById: () => null };
+      vm.runInThisContext(fs.readFileSync(skulptMainPath, 'utf8'), { filename: 'skulpt.min.js' });
+      vm.runInThisContext(fs.readFileSync(skulptStdlibPath, 'utf8'), {
+        filename: 'skulpt-stdlib.js',
+      });
+      const { executeInBrowserDirect } = await import('../src/utils/browserRuntime');
+      const { LANGUAGES } = await import('../src/data/languages');
+
+      // Default Python starter code (uses sys.stdin.read())
+      const pyLang = LANGUAGES.find((l) => l.id === 'python')!;
+      const starterRes = await executeInBrowserDirect({
+        jobId: 'py-starter-reg',
+        languageId: 'python',
+        code: pyLang.starterCode,
+        stdin: pyLang.sampleInput,
+        timeoutMs: 3000,
+      });
+      expect(starterRes.status).toBe('succeeded');
+      expect(starterRes.stdout).toBe('Count: 3, Sum: 60, Avg: 20.00\n');
+
+      // Mixing input() with sys.stdin.read() and readline()/readlines()
+      const mixRes = await executeInBrowserDirect({
+        jobId: 'py-mix-reg',
+        languageId: 'python',
+        code: [
+          'import sys',
+          'n = int(input())',
+          'first = sys.stdin.readline().strip()',
+          'rest = sys.stdin.read().split()',
+          'print(n, first, rest)',
+        ].join('\n'),
+        stdin: '2\nalpha\nbeta gamma\n',
+        timeoutMs: 3000,
+      });
+      expect(mixRes.status).toBe('succeeded');
+      expect(mixRes.stdout).toBe("2 alpha ['beta', 'gamma']\n");
+
+      const linesRes = await executeInBrowserDirect({
+        jobId: 'py-readlines-reg',
+        languageId: 'python',
+        code: 'import sys\nprint([l.strip() for l in sys.stdin.readlines()])\n',
+        stdin: 'x\ny\n',
+        timeoutMs: 3000,
+      });
+      expect(linesRes.status).toBe('succeeded');
+      expect(linesRes.stdout).toBe("['x', 'y']\n");
+
+      // C++ 32-bit unsigned vs signed comparison and logical right shift
+      const cppRes = await executeInBrowserDirect({
+        jobId: 'cpp-u32-reg',
+        languageId: 'cpp',
+        code: [
+          '#include <iostream>',
+          'using namespace std;',
+          'int main() {',
+          '    unsigned int u = 1;',
+          '    int s = -1;',
+          '    unsigned int um = 4294967295u;',
+          '    unsigned int x = 1u << 31;',
+          '    cout << (s < u) << " " << (u < s) << " " << (s == um) << " " << (x >> 1) << endl;',
+          '}',
+        ].join('\n'),
+        stdin: '',
+        timeoutMs: 3000,
+      });
+      expect(cppRes.status).toBe('succeeded');
+      expect(cppRes.stdout).toBe('0 1 1 1073741824\n');
+    } finally {
+      g.Sk = prevSk;
+      g.window = prevWindow;
+      g.document = prevDocument;
+    }
+  });
 });
 
 

@@ -578,12 +578,13 @@ function formatJscppError(err: unknown): string {
   return String(err);
 }
 
-function preparePythonStdinLines(stdin: string | undefined): string[] {
-  const raw = (stdin ?? '').replace(/\r\n/g, '\n');
-  if (raw === '') return [];
-  const trimmed = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
-  return trimmed.split('\n');
+interface SkulptStdinState {
+  raw: string;
+  pos: number;
 }
+
+const activeSkulptStdin = new WeakMap<object, SkulptStdinState>();
+const patchedSkulptPrototypes = new WeakSet<object>();
 
 function ensureSkulptEofError(Sk: unknown): void {
   const skAny = Sk as unknown as {
@@ -611,6 +612,155 @@ function ensureSkulptEofError(Sk: unknown): void {
       skAny.builtins.EOFError = EofCtor;
     }
   }
+}
+
+function readSkulptStdinLine(state: SkulptStdinState): string {
+  if (state.pos >= state.raw.length) return '';
+  const nlIdx = state.raw.indexOf('\n', state.pos);
+  if (nlIdx === -1) {
+    const rest = state.raw.slice(state.pos);
+    state.pos = state.raw.length;
+    return rest;
+  }
+  const line = state.raw.slice(state.pos, nlIdx + 1);
+  state.pos = nlIdx + 1;
+  return line;
+}
+
+function configureSkulptStdin(Sk: unknown, stdin: string | undefined): () => string {
+  ensureSkulptEofError(Sk);
+  const skKey = Sk as object;
+  const state: SkulptStdinState = {
+    raw: (stdin ?? '').replace(/\r\n/g, '\n'),
+    pos: 0,
+  };
+  activeSkulptStdin.set(skKey, state);
+
+  const skAny = Sk as unknown as {
+    builtin: {
+      file: {
+        $readline?: (self: { fileno?: number }, ...args: unknown[]) => unknown;
+        prototype: {
+          read?: unknown;
+          readline?: unknown;
+          readlines?: unknown;
+        };
+      };
+      func: new (fn: (...args: unknown[]) => unknown) => unknown;
+      str: new (v: string) => unknown;
+      list: new (items: unknown[]) => unknown;
+      EOFError?: new (msg: string) => Error;
+    };
+    ffi: { remapToJs: (v: unknown) => unknown };
+  };
+
+  if (!patchedSkulptPrototypes.has(skKey)) {
+    patchedSkulptPrototypes.add(skKey);
+    const fileCtor = skAny.builtin.file;
+    const origRead = fileCtor.prototype.read as { meth?: (...args: unknown[]) => unknown } | ((...args: unknown[]) => unknown);
+    const origReadlines = fileCtor.prototype.readlines;
+    const origDollarReadline = fileCtor.$readline;
+
+    fileCtor.prototype.read = new skAny.builtin.func(function (...args: unknown[]) {
+      const self = args[0] as { fileno?: number } | undefined;
+      const sizeArg = args[1];
+      if (self?.fileno === 0) {
+        const st = activeSkulptStdin.get(skKey);
+        if (!st || st.pos >= st.raw.length) return new skAny.builtin.str('');
+        const rawSize = sizeArg === undefined ? -1 : Number(skAny.ffi.remapToJs(sizeArg));
+        if (!Number.isFinite(rawSize) || rawSize < 0) {
+          const out = st.raw.slice(st.pos);
+          st.pos = st.raw.length;
+          return new skAny.builtin.str(out);
+        }
+        const out = st.raw.slice(st.pos, st.pos + rawSize);
+        st.pos = Math.min(st.raw.length, st.pos + rawSize);
+        return new skAny.builtin.str(out);
+      }
+      if (typeof origRead === 'function') return origRead(self, sizeArg);
+      const fn = (origRead as { meth?: (...a: unknown[]) => unknown })?.meth;
+      if (typeof fn === 'function') return fn(self, sizeArg);
+      return new skAny.builtin.str('');
+    });
+
+    fileCtor.$readline = function (self: { fileno?: number }, ...args: unknown[]) {
+      if (self?.fileno === 0) {
+        const st = activeSkulptStdin.get(skKey);
+        return new skAny.builtin.str(st ? readSkulptStdinLine(st) : '');
+      }
+      return origDollarReadline ? origDollarReadline(self, ...args) : new skAny.builtin.str('');
+    };
+
+    fileCtor.prototype.readline = new skAny.builtin.func(function (...args: unknown[]) {
+      const self = args[0] as { fileno?: number };
+      return fileCtor.$readline?.(self);
+    });
+
+    fileCtor.prototype.readlines = new skAny.builtin.func(function (...args: unknown[]) {
+      const self = args[0] as { fileno?: number } | undefined;
+      if (self?.fileno === 0) {
+        const st = activeSkulptStdin.get(skKey);
+        const lines: unknown[] = [];
+        if (st) {
+          while (st.pos < st.raw.length) {
+            lines.push(new skAny.builtin.str(readSkulptStdinLine(st)));
+          }
+        }
+        return new skAny.builtin.list(lines);
+      }
+      const origFn =
+        typeof origReadlines === 'function'
+          ? origReadlines
+          : (origReadlines as { meth?: (...a: unknown[]) => unknown })?.meth;
+      return typeof origFn === 'function' ? origFn(self) : new skAny.builtin.list([]);
+    });
+
+    // Ensure `input()` raises EOFError on exhausted stdin and strips a single trailing '\n',
+    // while `sys.stdin.readline()` returns '' on EOF and keeps '\n' (matching CPython).
+    const skBuiltinAny = skAny.builtin as unknown as Record<string, unknown>;
+    const skBuiltinsObj = (Sk as unknown as { builtins?: Record<string, unknown> }).builtins;
+    const origRawInput = skBuiltinAny.raw_input as ((prompt?: unknown) => unknown) | undefined;
+    const patchedInputImpl = function (prompt?: unknown) {
+      const st = activeSkulptStdin.get(skKey);
+      if (st) {
+        if (prompt !== undefined && prompt !== null) {
+          const promptStr = String(skAny.ffi.remapToJs(prompt) ?? '');
+          const skOutput = (Sk as unknown as { output?: (s: string) => void }).output;
+          if (promptStr && typeof skOutput === 'function') {
+            skOutput(promptStr);
+          }
+        }
+        const line = readSkulptStdinLine(st);
+        if (line === '') {
+          const EofCtor = skAny.builtin.EOFError;
+          if (EofCtor) throw new EofCtor('EOF when reading a line');
+          throw new Error('EOFError: EOF when reading a line');
+        }
+        return new skAny.builtin.str(line.endsWith('\n') ? line.slice(0, -1) : line);
+      }
+      return origRawInput ? origRawInput(prompt) : new skAny.builtin.str('');
+    };
+    skBuiltinAny.raw_input = patchedInputImpl;
+    skBuiltinAny.input = patchedInputImpl;
+    if (skBuiltinsObj) {
+      skBuiltinsObj.input = new skAny.builtin.func(patchedInputImpl);
+      if ('raw_input' in skBuiltinsObj) {
+        skBuiltinsObj.raw_input = skBuiltinsObj.input;
+      }
+    }
+  }
+
+  return () => {
+    const st = activeSkulptStdin.get(skKey);
+    if (!st) return '';
+    const line = readSkulptStdinLine(st);
+    if (line === '') {
+      const EofCtor = skAny.builtin.EOFError;
+      if (EofCtor) throw new EofCtor('EOF when reading a line');
+      throw new Error('EOFError: EOF when reading a line');
+    }
+    return line.endsWith('\n') ? line.slice(0, -1) : line;
+  };
 }
 
 interface JscppRuntimeValue {
@@ -1031,9 +1181,8 @@ export async function executeInBrowserDirect(
 
   if (request.languageId === 'python') {
     const Sk = await ensureSkulpt(origin);
-    ensureSkulptEofError(Sk);
     let stdout = '';
-    const stdinLines = preparePythonStdinLines(request.stdin);
+    const inputfun = configureSkulptStdin(Sk, request.stdin);
 
     Sk.execLimit = timeoutMs;
     Sk.configure({
@@ -1047,14 +1196,7 @@ export async function executeInBrowserDirect(
         }
         return files[filename];
       },
-      inputfun: () => {
-        if (stdinLines.length > 0) {
-          return stdinLines.shift() ?? '';
-        }
-        const EofCtor = (Sk.builtin as unknown as { EOFError?: new (msg: string) => Error }).EOFError;
-        if (EofCtor) throw new EofCtor('EOF when reading a line');
-        throw new Error('EOFError: EOF when reading a line');
-      },
+      inputfun,
       inputfunTakesPrompt: false,
       __future__: Sk.python3,
     });
@@ -1316,9 +1458,8 @@ export async function debugInBrowserDirect(
 
   if (request.languageId === 'python') {
     const Sk = await ensureSkulpt(origin);
-    ensureSkulptEofError(Sk);
     let stdout = '';
-    const stdinLines = preparePythonStdinLines(request.stdin);
+    const inputfun = configureSkulptStdin(Sk, request.stdin);
     const sourceLines = request.code.split('\n');
     const steps: DebugStep[] = [];
     let prevVarMap = new Map<string, string>();
@@ -1337,14 +1478,7 @@ export async function debugInBrowserDirect(
         }
         return files[filename];
       },
-      inputfun: () => {
-        if (stdinLines.length > 0) {
-          return stdinLines.shift() ?? '';
-        }
-        const EofCtor = (Sk.builtin as unknown as { EOFError?: new (msg: string) => Error }).EOFError;
-        if (EofCtor) throw new EofCtor('EOF when reading a line');
-        throw new Error('EOFError: EOF when reading a line');
-      },
+      inputfun,
       inputfunTakesPrompt: false,
       debugging: true,
       __future__: Sk.python3,
