@@ -578,6 +578,41 @@ function formatJscppError(err: unknown): string {
   return String(err);
 }
 
+function preparePythonStdinLines(stdin: string | undefined): string[] {
+  const raw = (stdin ?? '').replace(/\r\n/g, '\n');
+  if (raw === '') return [];
+  const trimmed = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
+  return trimmed.split('\n');
+}
+
+function ensureSkulptEofError(Sk: unknown): void {
+  const skAny = Sk as unknown as {
+    builtin: Record<string, unknown> & { Exception?: (...args: unknown[]) => unknown };
+    builtins?: Record<string, unknown>;
+    abstr?: {
+      buildNativeClass?: (
+        name: string,
+        opts: { base: unknown; constructor: (...args: unknown[]) => void },
+      ) => unknown;
+    };
+  };
+  if (skAny.builtin.EOFError) return;
+  const BaseExc = skAny.builtin.Exception;
+  const buildNative = skAny.abstr?.buildNativeClass;
+  if (typeof BaseExc === 'function' && typeof buildNative === 'function') {
+    const EofCtor = buildNative('EOFError', {
+      base: BaseExc,
+      constructor: function (this: unknown, ...args: unknown[]) {
+        (BaseExc as (...a: unknown[]) => unknown).apply(this, args);
+      },
+    });
+    skAny.builtin.EOFError = EofCtor;
+    if (skAny.builtins) {
+      skAny.builtins.EOFError = EofCtor;
+    }
+  }
+}
+
 interface JscppRuntimeValue {
   t?: unknown;
   v?: unknown;
@@ -968,7 +1003,10 @@ export async function executeInBrowserDirect(
     } catch (err) {
       const msg = formatJscppError(err);
       const isTimeout = /time limit exceeded/i.test(msg);
-      const isParse = /parsing failure|syntax|expected|undeclared|not defined/i.test(msg);
+      const isParse =
+        /parsing failure|syntax|expected|undeclared|not defined|cannot find|type mismatch|too many arguments|too few arguments|redefinition|conflicting/i.test(
+          msg,
+        );
       return {
         jobId: request.jobId,
         languageId: request.languageId,
@@ -993,8 +1031,9 @@ export async function executeInBrowserDirect(
 
   if (request.languageId === 'python') {
     const Sk = await ensureSkulpt(origin);
+    ensureSkulptEofError(Sk);
     let stdout = '';
-    const stdinLines = (request.stdin ?? '').split(/\r?\n/);
+    const stdinLines = preparePythonStdinLines(request.stdin);
 
     Sk.execLimit = timeoutMs;
     Sk.configure({
@@ -1008,7 +1047,14 @@ export async function executeInBrowserDirect(
         }
         return files[filename];
       },
-      inputfun: () => (stdinLines.length > 0 ? (stdinLines.shift() ?? '') : ''),
+      inputfun: () => {
+        if (stdinLines.length > 0) {
+          return stdinLines.shift() ?? '';
+        }
+        const EofCtor = (Sk.builtin as unknown as { EOFError?: new (msg: string) => Error }).EOFError;
+        if (EofCtor) throw new EofCtor('EOF when reading a line');
+        throw new Error('EOFError: EOF when reading a line');
+      },
       inputfunTakesPrompt: false,
       __future__: Sk.python3,
     });
@@ -1035,14 +1081,15 @@ export async function executeInBrowserDirect(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isTimeout = /time limit exceeded/i.test(msg);
+      const isSyntax = /SyntaxError|IndentationError|TabError|ParseError/i.test(msg);
       return {
         jobId: request.jobId,
         languageId: 'python',
-        status: isTimeout ? 'timed_out' : 'runtime_error',
-        phase: 'run',
+        status: isTimeout ? 'timed_out' : isSyntax ? 'compile_error' : 'runtime_error',
+        phase: isSyntax ? 'compile' : 'run',
         stdout,
-        stderr: msg,
-        compileOutput: '',
+        stderr: isSyntax ? '' : msg,
+        compileOutput: isSyntax ? msg : '',
         exitCode: isTimeout ? null : 1,
         durationMs: Math.max(1, Math.round(performance.now() - started)),
         compileDurationMs: 0,
@@ -1269,8 +1316,9 @@ export async function debugInBrowserDirect(
 
   if (request.languageId === 'python') {
     const Sk = await ensureSkulpt(origin);
+    ensureSkulptEofError(Sk);
     let stdout = '';
-    const stdinLines = (request.stdin ?? '').split(/\r?\n/);
+    const stdinLines = preparePythonStdinLines(request.stdin);
     const sourceLines = request.code.split('\n');
     const steps: DebugStep[] = [];
     let prevVarMap = new Map<string, string>();
@@ -1289,7 +1337,14 @@ export async function debugInBrowserDirect(
         }
         return files[filename];
       },
-      inputfun: () => (stdinLines.length > 0 ? (stdinLines.shift() ?? '') : ''),
+      inputfun: () => {
+        if (stdinLines.length > 0) {
+          return stdinLines.shift() ?? '';
+        }
+        const EofCtor = (Sk.builtin as unknown as { EOFError?: new (msg: string) => Error }).EOFError;
+        if (EofCtor) throw new EofCtor('EOF when reading a line');
+        throw new Error('EOFError: EOF when reading a line');
+      },
       inputfunTakesPrompt: false,
       debugging: true,
       __future__: Sk.python3,

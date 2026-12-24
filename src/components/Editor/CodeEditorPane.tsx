@@ -75,6 +75,7 @@ interface CodeEditorPaneProps {
   onSelectDebugStep?: (stepIndex: number) => void;
   onExitDebug?: () => void;
   onToggleVimMode?: () => void;
+  jumpTarget?: { line: number; column?: number; nonce: number } | null;
 }
 
 const DEBUG_SPEED_PRESETS = [
@@ -123,6 +124,7 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   onSelectDebugStep,
   onExitDebug,
   onToggleVimMode,
+  jumpTarget = null,
 }: CodeEditorPaneProps) {
   const editorRef = useRef<monacoType.editor.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<typeof monacoType | null>(null);
@@ -426,6 +428,25 @@ export const CodeEditorPane = memo(function CodeEditorPane({
     editor.revealLineInCenter(nextDiag.startLineNumber);
     editor.focus();
   };
+
+  const jumpNonce = jumpTarget?.nonce ?? 0;
+  const jumpLine = jumpTarget?.line ?? 0;
+  const jumpCol = jumpTarget?.column ?? 1;
+  useEffect(() => {
+    if (!jumpNonce || jumpLine < 1) return;
+    const editor = editorRef.current;
+    if (!editor) return;
+    const model = editor.getModel();
+    const clampedLine = model
+      ? Math.min(Math.max(1, jumpLine), model.getLineCount())
+      : jumpLine;
+    const clampedCol = model
+      ? Math.min(Math.max(1, jumpCol), model.getLineMaxColumn(clampedLine))
+      : Math.max(1, jumpCol);
+    editor.setPosition({ lineNumber: clampedLine, column: clampedCol });
+    editor.revealLineInCenter(clampedLine);
+    editor.focus();
+  }, [jumpNonce, jumpLine, jumpCol]);
 
   const handleFormat = () => {
     const editor = editorRef.current;

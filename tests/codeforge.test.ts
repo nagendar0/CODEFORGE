@@ -2128,5 +2128,481 @@ int main() {
     expect(fromSep[1].stdin).toBe('7 8\n');
     expect(fromSep[1].expectedOutput).toBe('15\n');
   });
+
+  it('parses GCC/G++ multi-line errors, warnings, notes, and snippets cleanly', async () => {
+    const { formatDiagnosticsAsText, formatDiagnosticsSummary, parseExecutionErrors } = await import(
+      '../src/utils/errorFormatter'
+    );
+    const gccRaw = [
+      "main.cpp:4:5: error: 'x' was not declared in this scope",
+      '    4 |     x = 10;',
+      '      |     ^',
+      "main.cpp:6:9: warning: unused variable 'tmp' [-Wunused-variable]",
+      '    6 |     int tmp = 0;',
+      '      |         ^~~',
+      'main.cpp:1:1: note: declared earlier',
+    ].join('\n');
+
+    const diags = parseExecutionErrors({
+      languageId: 'cpp',
+      status: 'compile_error',
+      compileOutput: gccRaw,
+    });
+    expect(diags).toHaveLength(3);
+    expect(diags[0]).toMatchObject({
+      severity: 'error',
+      kind: 'name',
+      category: 'Name Error',
+      line: 4,
+      column: 5,
+      location: 'main.cpp',
+    });
+    expect(diags[0].snippet).toContain('x = 10;');
+    expect(diags[0].hint).toContain('x');
+    expect(diags[1]).toMatchObject({
+      severity: 'warning',
+      kind: 'warning',
+      category: 'Unused Warning',
+      code: '-Wunused-variable',
+      line: 6,
+      column: 9,
+    });
+    expect(diags[2]).toMatchObject({
+      severity: 'note',
+      kind: 'note',
+    });
+
+    const summary = formatDiagnosticsSummary(diags, 'compile_error');
+    expect(summary).toEqual({
+      errorCount: 1,
+      warningCount: 1,
+      noteCount: 1,
+      runtimeExceptionCount: 0,
+      compileErrorCount: 1,
+      headline: '1 Error · 1 Warning',
+    });
+
+    const formatted = formatDiagnosticsAsText(diags);
+    expect(formatted).toContain('[ERROR] Name Error (main.cpp:4:5)');
+    expect(formatted).toContain('[WARNING] Unused Warning [-Wunused-variable] (main.cpp:6:9)');
+    expect(formatted).toContain('Hint:');
+  });
+
+  it('parses and deduplicates JSCPP C++ errors and extracts line/hints', async () => {
+    const { parseExecutionErrors } = await import('../src/utils/errorFormatter');
+    const parseMsg = "Line 7: Parsing failure: Expected ';' but '}' found";
+    const diags = parseExecutionErrors({
+      languageId: 'cpp',
+      status: 'compile_error',
+      compileOutput: parseMsg,
+      errorMessage: parseMsg,
+    });
+    expect(diags).toHaveLength(1);
+    expect(diags[0].line).toBe(7);
+    expect(diags[0].category).toBe('Syntax Error');
+    expect(diags[0].hint).toContain(';');
+
+    const tleDiags = parseExecutionErrors({
+      languageId: 'cpp',
+      status: 'timed_out',
+      stderr: 'Time limit exceeded',
+      errorMessage: 'Execution timed out after 2000 ms.',
+    });
+    expect(tleDiags).toHaveLength(1);
+    expect(tleDiags[0].category).toBe('Timeout');
+    expect(tleDiags[0].code).toBe('TLE');
+  });
+
+  it('parses Python tracebacks, Skulpt errors, Rust, and Go diagnostics', async () => {
+    const { parseExecutionErrors } = await import('../src/utils/errorFormatter');
+    const pyTraceback = [
+      'Traceback (most recent call last):',
+      '  File "<stdin>", line 3, in <module>',
+      '    print(1 / 0)',
+      'ZeroDivisionError: division by zero',
+    ].join('\n');
+    const pyDiags = parseExecutionErrors({
+      languageId: 'python',
+      status: 'runtime_error',
+      stderr: pyTraceback,
+    });
+    expect(pyDiags).toHaveLength(1);
+    expect(pyDiags[0]).toMatchObject({
+      severity: 'error',
+      code: 'ZeroDivisionError',
+      kind: 'math',
+      category: 'Math Exception',
+      line: 3,
+      location: '<stdin>',
+    });
+    expect(pyDiags[0].snippet).toContain('print(1 / 0)');
+    expect(pyDiags[0].hint).toContain('divisor');
+
+    const skulptSyntax = parseExecutionErrors({
+      languageId: 'python',
+      status: 'compile_error',
+      compileOutput: 'SyntaxError: bad input on line 2',
+    });
+    expect(skulptSyntax[0]).toMatchObject({
+      code: 'SyntaxError',
+      category: 'Syntax Error',
+      line: 2,
+    });
+
+    const rustDiags = parseExecutionErrors({
+      languageId: 'rust',
+      status: 'compile_error',
+      compileOutput: [
+        'error[E0308]: mismatched types',
+        ' --> src/main.rs:5:12',
+        '  |',
+        '5 |     let x: i32 = "hi";',
+        '  |            ^^^ expected `i32`, found `&str`',
+      ].join('\n'),
+    });
+    expect(rustDiags).toHaveLength(1);
+    expect(rustDiags[0]).toMatchObject({
+      code: 'E0308',
+      line: 5,
+      column: 12,
+      location: 'main.rs',
+    });
+
+    const goDiags = parseExecutionErrors({
+      languageId: 'go',
+      status: 'compile_error',
+      compileOutput: './main.go:8:2: undefined: fmt',
+    });
+    expect(goDiags).toHaveLength(1);
+    expect(goDiags[0]).toMatchObject({
+      line: 8,
+      column: 2,
+      location: 'main.go',
+    });
+  });
+
+  it('classifies Python syntax errors as compile_error in browser runtime', async () => {
+    const skulptMainPath = path.resolve(process.cwd(), 'public/runtimes/skulpt.min.js');
+    const skulptStdlibPath = path.resolve(process.cwd(), 'public/runtimes/skulpt-stdlib.js');
+    const g = globalThis as unknown as {
+      Sk?: unknown;
+      window?: typeof globalThis;
+      document?: { getElementById?: () => null };
+    };
+    const prevSk = g.Sk;
+    const prevWindow = g.window;
+    const prevDocument = g.document;
+    try {
+      if (!g.window) g.window = globalThis;
+      if (!g.document) g.document = { getElementById: () => null };
+      vm.runInThisContext(fs.readFileSync(skulptMainPath, 'utf8'), { filename: 'skulpt.min.js' });
+      vm.runInThisContext(fs.readFileSync(skulptStdlibPath, 'utf8'), {
+        filename: 'skulpt-stdlib.js',
+      });
+      const { executeInBrowserDirect } = await import('../src/utils/browserRuntime');
+      const res = await executeInBrowserDirect({
+        jobId: 'py-syntax-check',
+        languageId: 'python',
+        code: 'if True\n  print(1)\n',
+        stdin: '',
+        timeoutMs: 3000,
+      });
+      expect(res.status).toBe('compile_error');
+      expect(res.phase).toBe('compile');
+      expect(res.compileOutput).toMatch(/SyntaxError/i);
+    } finally {
+      g.Sk = prevSk;
+      g.window = prevWindow;
+      g.document = prevDocument;
+    }
+  });
+
+  it('categorizes granular compiler warnings and runtime exceptions with jumpable frames', async () => {
+    const { formatDiagnosticsSummary, parseExecutionErrors } = await import(
+      '../src/utils/errorFormatter'
+    );
+
+    const gccWarnings = [
+      'main.cpp:5:18: warning: comparison of integer expressions of different signedness [-Wsign-compare]',
+      'main.cpp:11:1: warning: control reaches end of non-void function [-Wreturn-type]',
+    ].join('\n');
+    const warnDiags = parseExecutionErrors({
+      languageId: 'cpp',
+      status: 'succeeded',
+      compileOutput: gccWarnings,
+    });
+    expect(warnDiags).toHaveLength(2);
+    expect(warnDiags[0]).toMatchObject({
+      severity: 'warning',
+      kind: 'warning',
+      category: 'Sign Warning',
+      code: '-Wsign-compare',
+      line: 5,
+      column: 18,
+    });
+    expect(warnDiags[1]).toMatchObject({
+      severity: 'warning',
+      kind: 'warning',
+      category: 'Return Warning',
+      code: '-Wreturn-type',
+      line: 11,
+      column: 1,
+    });
+
+    const javaExc = [
+      'Exception in thread "main" java.lang.NullPointerException: Cannot invoke "String.length()" because "s" is null',
+      '    at Main.helper(Main.java:14)',
+      '    at Main.main(Main.java:5)',
+    ].join('\n');
+    const javaDiags = parseExecutionErrors({
+      languageId: 'java',
+      status: 'runtime_error',
+      stderr: javaExc,
+    });
+    expect(javaDiags).toHaveLength(1);
+    expect(javaDiags[0]).toMatchObject({
+      kind: 'memory',
+      category: 'Memory Exception',
+      code: 'NullPointerException',
+      line: 14,
+      location: 'Main.java',
+    });
+    expect(javaDiags[0].frames).toHaveLength(2);
+    expect(formatDiagnosticsSummary(javaDiags, 'runtime_error').runtimeExceptionCount).toBe(1);
+
+    const goPanic = [
+      'panic: runtime error: index out of range [5] with length 3',
+      'goroutine 1 [running]:',
+      'main.main()',
+      '\t/tmp/main.go:9 +0x18',
+    ].join('\n');
+    const goDiags = parseExecutionErrors({
+      languageId: 'go',
+      status: 'runtime_error',
+      stderr: goPanic,
+    });
+    expect(goDiags[0]).toMatchObject({
+      kind: 'memory',
+      category: 'Bounds Exception',
+      line: 9,
+      location: 'main.go',
+    });
+
+    const rustPanic = "thread 'main' panicked at 'index out of bounds: the len is 3 but the index is 5', src/main.rs:8:5";
+    const rustDiags = parseExecutionErrors({
+      languageId: 'rust',
+      status: 'runtime_error',
+      stderr: rustPanic,
+    });
+    expect(rustDiags[0]).toMatchObject({
+      kind: 'memory',
+      category: 'Bounds Exception',
+      line: 8,
+      column: 5,
+      location: 'main.rs',
+    });
+
+    const multiPy = [
+      'Traceback (most recent call last):',
+      '  File "<stdin>", line 6, in <module>',
+      '    solve()',
+      '  File "<stdin>", line 3, in solve',
+      '    print(arr[10])',
+      '  File "/usr/lib/python3.11/internal.py", line 99, in _helper',
+      '    raise IndexError("list index out of range")',
+      'IndexError: list index out of range',
+    ].join('\n');
+    const pyDiags = parseExecutionErrors({
+      languageId: 'python',
+      status: 'runtime_error',
+      stderr: multiPy,
+    });
+    expect(pyDiags[0]).toMatchObject({
+      kind: 'memory',
+      category: 'Bounds Exception',
+      code: 'IndexError',
+      line: 3,
+      location: '<stdin>',
+    });
+    expect(pyDiags[0].frames).toHaveLength(3);
+  });
+
+  it('generates safe one-click quick fixes for common C++ and Python errors', async () => {
+    const { parseExecutionErrors } = await import('../src/utils/errorFormatter');
+    const { getQuickFixesForDiagnostic } = await import('../src/utils/errorQuickFixes');
+
+    // C++ missing semicolon
+    const semiCode = 'int main() {\n    int x = 5\n    return 0;\n}\n';
+    const semiDiag = parseExecutionErrors({
+      languageId: 'cpp',
+      status: 'compile_error',
+      compileOutput: "main.cpp:3:5: error: expected ';' before 'return'",
+    })[0];
+    const semiFixes = getQuickFixesForDiagnostic(semiDiag, semiCode, 'cpp');
+    expect(semiFixes.length).toBeGreaterThan(0);
+    expect(semiFixes[0].apply(semiCode)?.code).toContain('int x = 5;');
+
+    // C++ missing #include <vector> + using namespace std;
+    const vecCode = '#include <iostream>\nint main() {\n    vector<int> a;\n    return 0;\n}\n';
+    const vecDiag = parseExecutionErrors({
+      languageId: 'cpp',
+      status: 'compile_error',
+      compileOutput: "main.cpp:3:5: error: 'vector' was not declared in this scope",
+    })[0];
+    const vecFixes = getQuickFixesForDiagnostic(vecDiag, vecCode, 'cpp');
+    const incFix = vecFixes.find((f) => f.label.includes('<vector>'));
+    const stdFix = vecFixes.find((f) => f.label.includes('using namespace std'));
+    expect(incFix?.apply(vecCode)?.code).toContain('#include <vector>');
+    expect(stdFix?.apply(vecCode)?.code).toContain('using namespace std;');
+
+    // C++ -Wsign-compare
+    const signCode = '#include <vector>\nint main() {\n    std::vector<int> v;\n    for (int i = 0; i < v.size(); i++) {}\n}\n';
+    const signDiag = parseExecutionErrors({
+      languageId: 'cpp',
+      status: 'succeeded',
+      compileOutput: 'main.cpp:4:23: warning: comparison of integer expressions of different signedness [-Wsign-compare]',
+    })[0];
+    const signFixes = getQuickFixesForDiagnostic(signDiag, signCode, 'cpp');
+    expect(signFixes[0].apply(signCode)?.code).toContain('(int)v.size()');
+
+    // Python missing colon + NameError import + tabs
+    const colonCode = 'if x > 0\n    print(x)\n';
+    const colonDiag = parseExecutionErrors({
+      languageId: 'python',
+      status: 'compile_error',
+      compileOutput: 'SyntaxError: expected \':\' on line 1',
+    })[0];
+    const colonFix = getQuickFixesForDiagnostic(colonDiag, colonCode, 'python').find((f) =>
+      f.label.includes(':'),
+    );
+    expect(colonFix?.apply(colonCode)?.code).toBe('if x > 0:\n    print(x)\n');
+
+    const pyNameCode = 'q = deque([1, 2, 3])\nprint(q)\n';
+    const pyNameDiag = parseExecutionErrors({
+      languageId: 'python',
+      status: 'runtime_error',
+      stderr: "NameError: name 'deque' is not defined on line 1",
+    })[0];
+    const pyNameFix = getQuickFixesForDiagnostic(pyNameDiag, pyNameCode, 'python')[0];
+    expect(pyNameFix.apply(pyNameCode)?.code).toContain('from collections import deque');
+
+    const tabCode = 'def f():\n\treturn 1\n';
+    const tabDiag = parseExecutionErrors({
+      languageId: 'python',
+      status: 'compile_error',
+      compileOutput: 'IndentationError: unexpected indent on line 2',
+    })[0];
+    const tabFix = getQuickFixesForDiagnostic(tabDiag, tabCode, 'python').find((f) =>
+      f.label.toLowerCase().includes('tabs'),
+    );
+    expect(tabFix?.apply(tabCode)?.code).toBe('def f():\n    return 1\n');
+  });
+
+  it('tracks run history per tab with cap, timing deltas, verdicts, and diffs', async () => {
+    const {
+      appendRunHistoryEntry,
+      buildLineComparisonDiff,
+      clearTabRunHistory,
+      deriveRunVerdict,
+      formatDurationDelta,
+      removeRunHistoryEntry,
+    } = await import('../src/utils/runHistory');
+
+    expect(deriveRunVerdict('compile_error')).toBe('CE');
+    expect(deriveRunVerdict('timed_out')).toBe('TLE');
+    expect(deriveRunVerdict('runtime_error')).toBe('RE');
+    expect(deriveRunVerdict('succeeded', { passed: 2, total: 3 })).toBe('WA');
+    expect(deriveRunVerdict('succeeded', { passed: 3, total: 3 })).toBe('AC');
+
+    expect(formatDurationDelta(30, 50)).toEqual({ label: '-20 ms', improved: true, regressed: false });
+    expect(formatDurationDelta(80, 50)).toEqual({ label: '+30 ms', improved: false, regressed: true });
+    expect(formatDurationDelta(50, 50)).toEqual({ label: '±0 ms', improved: false, regressed: false });
+
+    let map = {};
+    for (let i = 1; i <= 4; i++) {
+      map = appendRunHistoryEntry(
+        map,
+        {
+          id: `r${i}`,
+          tabId: 'tab-1',
+          timestamp: new Date().toISOString(),
+          languageId: 'cpp',
+          status: 'succeeded',
+          verdict: 'AC',
+          durationMs: i * 10,
+          compileDurationMs: 1,
+          exitCode: 0,
+          code: `// v${i}`,
+          stdin: '',
+          stdout: `out ${i}`,
+          stderr: '',
+          compileOutput: '',
+          errorMessage: null,
+          runtimeUsed: 'Built-in C++',
+        },
+        3,
+      );
+    }
+    expect((map as Record<string, Array<{ id: string }>>)['tab-1'].map((e) => e.id)).toEqual([
+      'r4',
+      'r3',
+      'r2',
+    ]);
+    map = removeRunHistoryEntry(map, 'tab-1', 'r3');
+    expect((map as Record<string, Array<{ id: string }>>)['tab-1'].map((e) => e.id)).toEqual([
+      'r4',
+      'r2',
+    ]);
+    map = clearTabRunHistory(map, 'tab-1');
+    expect((map as Record<string, unknown>)['tab-1']).toBeUndefined();
+
+    const diff = buildLineComparisonDiff('a\nb\nc', 'a\nx\nc\nd');
+    expect(diff.changedCount).toBe(2);
+    expect(diff.rows.map((r) => r.status)).toEqual(['same', 'changed', 'same', 'added']);
+  });
+
+  it('raises CPython-accurate EOFError on exhausted stdin in offline Python runtime', async () => {
+    const skulptMainPath = path.resolve(process.cwd(), 'public/runtimes/skulpt.min.js');
+    const skulptStdlibPath = path.resolve(process.cwd(), 'public/runtimes/skulpt-stdlib.js');
+    const g = globalThis as unknown as {
+      Sk?: unknown;
+      window?: typeof globalThis;
+      document?: { getElementById?: () => null };
+    };
+    const prevSk = g.Sk;
+    const prevWindow = g.window;
+    const prevDocument = g.document;
+    try {
+      if (!g.window) g.window = globalThis;
+      if (!g.document) g.document = { getElementById: () => null };
+      vm.runInThisContext(fs.readFileSync(skulptMainPath, 'utf8'), { filename: 'skulpt.min.js' });
+      vm.runInThisContext(fs.readFileSync(skulptStdlibPath, 'utf8'), {
+        filename: 'skulpt-stdlib.js',
+      });
+      const { executeInBrowserDirect } = await import('../src/utils/browserRuntime');
+      const res = await executeInBrowserDirect({
+        jobId: 'py-eof-check',
+        languageId: 'python',
+        code: [
+          'vals = []',
+          'while True:',
+          '    try:',
+          '        vals.append(int(input()))',
+          '    except EOFError:',
+          '        break',
+          'print(len(vals), sum(vals))',
+        ].join('\n'),
+        stdin: '5\n10\n15\n',
+        timeoutMs: 3000,
+      });
+      expect(res.status).toBe('succeeded');
+      expect(res.stdout.trim()).toBe('3 30');
+    } finally {
+      g.Sk = prevSk;
+      g.window = prevWindow;
+      g.document = prevDocument;
+    }
+  });
 });
+
 

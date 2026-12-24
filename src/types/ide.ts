@@ -232,6 +232,26 @@ export interface TestCaseRunResult {
   errorMessage: string | null;
 }
 
+export interface RunHistoryEntry {
+  id: string;
+  tabId: string;
+  timestamp: string;
+  languageId: string;
+  status: ExecutionStatus;
+  verdict: 'AC' | 'WA' | 'TLE' | 'RE' | 'CE';
+  durationMs: number;
+  compileDurationMs: number;
+  exitCode: number | null;
+  code: string;
+  stdin: string;
+  stdout: string;
+  stderr: string;
+  compileOutput: string;
+  errorMessage: string | null;
+  runtimeUsed: string | null;
+  caseSummary?: { passed: number; total: number } | null;
+}
+
 export type OutputCheckerMode = 'exact' | 'token' | 'float_1e6' | 'float_1e9';
 
 export interface EditorTab {

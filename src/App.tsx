@@ -48,12 +48,23 @@ import {
 } from './utils/runtimeDirectDownloads';
 import { isRuntimeActive } from './utils/runtimeStatus';
 import { doesOutputMatchExpected } from './utils/testCases';
+import type { QuickFixAction } from './utils/errorQuickFixes';
+import {
+  type RunHistoryMap,
+  appendRunHistoryEntry,
+  clearTabRunHistory,
+  deriveRunVerdict,
+  loadRunHistory,
+  removeRunHistoryEntry,
+  saveRunHistory,
+} from './utils/runHistory';
 import type {
   AppSettings,
   AppUpdateCheckResult,
   EditorTab,
   ExecutionResult,
   OutputCheckerMode,
+  RunHistoryEntry,
   RuntimeInstallResult,
   RuntimeProgressState,
   RuntimeStatus,
@@ -987,6 +998,97 @@ export default function App() {
     }
   }, [activeDebugTrace, activeTab.breakpoints, activeTab.id, activeDebugStepIndex]);
 
+  const [jumpTarget, setJumpTarget] = useState<{
+    line: number;
+    column?: number;
+    nonce: number;
+  } | null>(null);
+
+  const [runHistoryByTab, setRunHistoryByTab] = useState<RunHistoryMap>(() => loadRunHistory());
+  const [undoEdit, setUndoEdit] = useState<{
+    tabId: string;
+    previousCode: string;
+    summary: string;
+  } | null>(null);
+
+  const recordRunHistory = useCallback((entry: RunHistoryEntry) => {
+    setRunHistoryByTab((prev) => {
+      const next = appendRunHistoryEntry(prev, entry);
+      saveRunHistory(next);
+      return next;
+    });
+  }, []);
+
+  const handleDeleteHistoryEntry = useCallback((entryId: string) => {
+    const tabId = activeTabIdRef.current;
+    setRunHistoryByTab((prev) => {
+      const next = removeRunHistoryEntry(prev, tabId, entryId);
+      saveRunHistory(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearHistory = useCallback(() => {
+    const tabId = activeTabIdRef.current;
+    setRunHistoryByTab((prev) => {
+      const next = clearTabRunHistory(prev, tabId);
+      saveRunHistory(next);
+      return next;
+    });
+  }, []);
+
+  const handleJumpToLine = useCallback((line: number, column = 1) => {
+    setJumpTarget((prev) => ({
+      line,
+      column,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    setMobilePane('editor');
+  }, []);
+
+  const handleApplyQuickFix = useCallback(
+    (fix: QuickFixAction) => {
+      const tab = tabs.find((t) => t.id === activeTabIdRef.current);
+      if (!tab) return;
+      const applied = fix.apply(tab.code);
+      if (!applied || applied.code === tab.code) return;
+      setUndoEdit({
+        tabId: tab.id,
+        previousCode: tab.code,
+        summary: `Applied fix: ${applied.summary}`,
+      });
+      updateTabById(tab.id, (t) => ({ ...t, code: applied.code }));
+      handleJumpToLine(applied.targetLine, 1);
+    },
+    [tabs, updateTabById, handleJumpToLine],
+  );
+
+  const handleRestoreHistoryCode = useCallback(
+    (entry: RunHistoryEntry) => {
+      const tab = tabs.find((t) => t.id === activeTabIdRef.current);
+      if (!tab || entry.code === tab.code) return;
+      setUndoEdit({
+        tabId: tab.id,
+        previousCode: tab.code,
+        summary: 'Restored code from run history',
+      });
+      updateTabById(tab.id, (t) => ({ ...t, code: entry.code }));
+    },
+    [tabs, updateTabById],
+  );
+
+  const activeUndoBanner = useMemo(() => {
+    if (!undoEdit || undoEdit.tabId !== activeTab.id) return null;
+    return {
+      summary: undoEdit.summary,
+      onUndo: () => {
+        updateTabById(undoEdit.tabId, (t) => ({ ...t, code: undoEdit.previousCode }));
+        setUndoEdit(null);
+      },
+      onDismiss: () => setUndoEdit(null),
+    };
+  }, [undoEdit, activeTab.id, updateTabById]);
+
   const handleAddWatch = useCallback((expr: string) => {
     const clean = expr.trim();
     if (!clean) return;
@@ -1160,6 +1262,35 @@ export default function App() {
           break;
         }
       }
+      if (lastExecResult) {
+        const passedCount = collected.filter((r) => r.passed).length;
+        const totalDurationMs = collected.reduce((sum, r) => sum + r.durationMs, 0);
+        const worstStatus =
+          collected.find((r) => r.status === 'compile_error')?.status ??
+          collected.find((r) => r.status === 'timed_out')?.status ??
+          collected.find((r) => r.status === 'runtime_error')?.status ??
+          collected.find((r) => r.status === 'terminated')?.status ??
+          lastExecResult.status;
+        recordRunHistory({
+          id: `hist-tc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          tabId: targetTabId,
+          timestamp: new Date().toISOString(),
+          languageId: activeLanguage.id,
+          status: worstStatus,
+          verdict: deriveRunVerdict(worstStatus, { passed: passedCount, total: cases.length }),
+          durationMs: totalDurationMs,
+          compileDurationMs: lastExecResult.compileDurationMs,
+          exitCode: lastExecResult.exitCode,
+          code,
+          stdin: cases[0]?.stdin ?? '',
+          stdout: collected.map((r, i) => `Case ${i + 1}: ${r.passed ? 'PASS' : 'FAIL'}\n${r.stdout}`).join('\n'),
+          stderr: lastExecResult.stderr,
+          compileOutput: lastExecResult.compileOutput,
+          errorMessage: lastExecResult.errorMessage,
+          runtimeUsed: lastExecResult.runtimeUsed,
+          caseSummary: { passed: passedCount, total: cases.length },
+        });
+      }
       setBackendMode(ideBridge.getBackendMode());
       setBackendStatus('online');
       setBackendError(null);
@@ -1209,6 +1340,7 @@ export default function App() {
     settings.defaultTimeoutMs,
     settings.customPaths,
     updateTabById,
+    recordRunHistory,
   ]);
 
   const handleRun = useCallback(async () => {
@@ -1235,6 +1367,25 @@ export default function App() {
         customCompilerPath: settings.customPaths[activeLanguage.id],
       });
       updateTabById(targetTabId, (t) => ({ ...t, result: execResult }));
+      recordRunHistory({
+        id: `hist-${jobId}`,
+        tabId: targetTabId,
+        timestamp: new Date().toISOString(),
+        languageId: activeLanguage.id,
+        status: execResult.status,
+        verdict: deriveRunVerdict(execResult.status, null),
+        durationMs: execResult.durationMs,
+        compileDurationMs: execResult.compileDurationMs,
+        exitCode: execResult.exitCode,
+        code,
+        stdin,
+        stdout: execResult.stdout,
+        stderr: execResult.stderr,
+        compileOutput: execResult.compileOutput,
+        errorMessage: execResult.errorMessage,
+        runtimeUsed: execResult.runtimeUsed,
+        caseSummary: null,
+      });
       const activeMode = ideBridge.getBackendMode();
       setBackendMode(activeMode);
       setBackendStatus('online');
@@ -1302,6 +1453,7 @@ export default function App() {
     settings.defaultTimeoutMs,
     settings.customPaths,
     updateTabById,
+    recordRunHistory,
     runtimes,
   ]);
 
@@ -2429,6 +2581,7 @@ export default function App() {
             onSelectDebugStep={handleSelectDebugStep}
             onExitDebug={handleExitDebug}
             onToggleVimMode={() => void handleToggleVimMode()}
+            jumpTarget={jumpTarget}
           />
         </section>
 
@@ -2543,6 +2696,14 @@ export default function App() {
                 onInstallRuntime={handleInstallRuntime}
                 onOpenRuntimes={openRuntimesModal}
                 onRetryBackend={handleRetryBackend}
+                onJumpToLine={handleJumpToLine}
+                code={code}
+                onApplyQuickFix={handleApplyQuickFix}
+                runHistory={runHistoryByTab[activeTab.id] ?? []}
+                onRestoreHistoryCode={handleRestoreHistoryCode}
+                onDeleteHistoryEntry={handleDeleteHistoryEntry}
+                onClearHistory={handleClearHistory}
+                undoBanner={activeUndoBanner}
               />
             </div>
           </section>

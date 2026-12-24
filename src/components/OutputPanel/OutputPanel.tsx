@@ -12,10 +12,12 @@ import {
   Eraser,
   Eye,
   FlaskConical,
+  History,
   Layers,
   Loader2,
   OctagonX,
   Plus,
+  RotateCcw,
   Trash2,
   WrapText,
   XCircle,
@@ -26,6 +28,7 @@ import type {
   ExecutionResult,
   LanguageDefinition,
   OutputCheckerMode,
+  RunHistoryEntry,
   RuntimeInstallResult,
   RuntimeProgressState,
   RuntimeStatus,
@@ -44,6 +47,9 @@ import {
   getTestCaseVerdict,
   type TestVerdict,
 } from '../../utils/testCases';
+import { ErrorMessageView } from './ErrorMessageView';
+import { RunHistoryView } from './RunHistoryView';
+import type { QuickFixAction } from '../../utils/errorQuickFixes';
 
 const VERDICT_STYLES: Record<TestVerdict, string> = {
   AC: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400',
@@ -80,6 +86,14 @@ interface OutputPanelProps {
   onInstallRuntime: (languageId: string) => Promise<RuntimeInstallResult>;
   onOpenRuntimes: () => void;
   onRetryBackend?: () => void;
+  onJumpToLine?: (line: number, column?: number) => void;
+  code?: string;
+  onApplyQuickFix?: (fix: QuickFixAction) => void;
+  runHistory?: RunHistoryEntry[];
+  onRestoreHistoryCode?: (entry: RunHistoryEntry) => void;
+  onDeleteHistoryEntry?: (entryId: string) => void;
+  onClearHistory?: () => void;
+  undoBanner?: { summary: string; onUndo: () => void; onDismiss: () => void } | null;
 }
 
 export const OutputPanel = memo(function OutputPanel({
@@ -109,8 +123,16 @@ export const OutputPanel = memo(function OutputPanel({
   onInstallRuntime,
   onOpenRuntimes,
   onRetryBackend,
+  onJumpToLine,
+  code = '',
+  onApplyQuickFix,
+  runHistory = [],
+  onRestoreHistoryCode,
+  onDeleteHistoryEntry,
+  onClearHistory,
+  undoBanner = null,
 }: OutputPanelProps) {
-  const [activeTab, setActiveTab] = useState<'output' | 'compiler' | 'cases'>('output');
+  const [activeTab, setActiveTab] = useState<'output' | 'compiler' | 'cases' | 'history'>('output');
   const [copied, setCopied] = useState(false);
   const [wrapOutput, setWrapOutput] = useState(true);
   const [watchDraft, setWatchDraft] = useState('');
@@ -205,6 +227,7 @@ export const OutputPanel = memo(function OutputPanel({
       return [
         currentDebugStep?.stdout ?? debugTrace?.stdout,
         currentDebugStep?.stderr ?? debugTrace?.stderr,
+        debugTrace?.errorMessage,
       ]
         .filter(Boolean)
         .join('\n');
@@ -212,12 +235,16 @@ export const OutputPanel = memo(function OutputPanel({
     if (effectiveTab === 'cases' && hasTestResults) {
       const selected =
         testCaseResults.find((r) => r.caseId === selectedCaseId) ?? testCaseResults[0];
-      return [selected?.stdout, selected?.stderr].filter(Boolean).join('\n');
+      return [selected?.stdout, selected?.compileOutput, selected?.stderr, selected?.errorMessage]
+        .filter(Boolean)
+        .join('\n');
     }
     if (effectiveTab === 'compiler') {
       return result?.compileOutput ?? '';
     }
-    return [result?.stdout, result?.stderr].filter(Boolean).join('\n');
+    return [result?.stdout, result?.compileOutput, result?.stderr, result?.status !== 'succeeded' ? result?.errorMessage : null]
+      .filter(Boolean)
+      .join('\n');
   }, [
     isDebugActive,
     currentDebugStep,
@@ -472,6 +499,23 @@ export const OutputPanel = memo(function OutputPanel({
                       Compiler
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('history')}
+                    className={`flex items-center gap-1 px-2 py-0.5 text-xs font-medium rounded transition-colors ${
+                      effectiveTab === 'history'
+                        ? 'bg-[var(--cf-bg-elevated)] text-[var(--cf-text-primary)]'
+                        : 'text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]'
+                    }`}
+                  >
+                    <History className="w-3 h-3" />
+                    <span>History</span>
+                    {runHistory.length > 0 && (
+                      <span className="text-[10px] font-mono opacity-75 tabular-nums">
+                        {runHistory.length}
+                      </span>
+                    )}
+                  </button>
                 </div>
               )}
 
@@ -585,17 +629,20 @@ export const OutputPanel = memo(function OutputPanel({
                   </div>
                 )}
 
-                {debugTrace.errorMessage && debugTrace.status !== 'succeeded' && (
-                  <div className="p-2 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400">
-                    {debugTrace.errorMessage}
-                  </div>
-                )}
-
-                {debugTrace.compileOutput && debugTrace.status === 'compile_error' && (
-                  <pre className="whitespace-pre-wrap break-words text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded p-2">
-                    {debugTrace.compileOutput}
-                  </pre>
-                )}
+                {(debugTrace.errorMessage && debugTrace.status !== 'succeeded') ||
+                (debugTrace.compileOutput && debugTrace.status === 'compile_error') ? (
+                  <ErrorMessageView
+                    languageId={language.id}
+                    status={debugTrace.status}
+                    compileOutput={debugTrace.status === 'compile_error' ? debugTrace.compileOutput : null}
+                    errorMessage={debugTrace.errorMessage}
+                    compact
+                    wrapClass={wrapClass}
+                    code={code}
+                    onJumpToLine={onJumpToLine}
+                    onApplyQuickFix={onApplyQuickFix}
+                  />
+                ) : null}
 
                 {currentDebugStep ? (
                   <>
@@ -609,9 +656,15 @@ export const OutputPanel = memo(function OutputPanel({
                       </div>
                     )}
                     {currentDebugStep.stderr && (
-                      <pre className="whitespace-pre-wrap break-words text-rose-400 leading-relaxed">
-                        {currentDebugStep.stderr}
-                      </pre>
+                      <ErrorMessageView
+                        languageId={language.id}
+                        status={debugTrace.status}
+                        stderr={currentDebugStep.stderr}
+                        heading="Standard Error (stderr)"
+                        compact
+                        wrapClass={wrapClass}
+                        onJumpToLine={onJumpToLine}
+                      />
                     )}
                   </>
                 ) : (
@@ -891,6 +944,13 @@ export const OutputPanel = memo(function OutputPanel({
                 )}
               </div>
             </div>
+          ) : effectiveTab === 'history' ? (
+            <RunHistoryView
+              entries={runHistory}
+              onRestoreCode={(entry) => onRestoreHistoryCode?.(entry)}
+              onDeleteEntry={(id) => onDeleteHistoryEntry?.(id)}
+              onClearHistory={() => onClearHistory?.()}
+            />
           ) : effectiveTab === 'cases' ? (
             <div className="p-3 space-y-3 text-xs">
               {isRunningCases ? (
@@ -994,16 +1054,21 @@ export const OutputPanel = memo(function OutputPanel({
                     </div>
                   )}
 
-                  {selectedCaseResult.compileOutput && (
-                    <pre className="p-2.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400 font-mono whitespace-pre-wrap break-words">
-                      {selectedCaseResult.compileOutput}
-                    </pre>
-                  )}
-
-                  {selectedCaseResult.errorMessage && (
-                    <div className="p-2 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400 font-mono">
-                      {selectedCaseResult.errorMessage}
-                    </div>
+                  {(selectedCaseResult.compileOutput ||
+                    selectedCaseResult.errorMessage ||
+                    selectedCaseResult.stderr) && (
+                    <ErrorMessageView
+                      languageId={language.id}
+                      status={selectedCaseResult.status}
+                      compileOutput={selectedCaseResult.compileOutput}
+                      stderr={selectedCaseResult.stderr}
+                      errorMessage={selectedCaseResult.errorMessage}
+                      compact
+                      wrapClass={wrapClass}
+                      code={code}
+                      onJumpToLine={onJumpToLine}
+                      onApplyQuickFix={onApplyQuickFix}
+                    />
                   )}
 
                   {effectiveCaseViewMode === 'diff' && selectedCaseDiff ? (
@@ -1109,16 +1174,7 @@ export const OutputPanel = memo(function OutputPanel({
                     </div>
                   )}
 
-                  {selectedCaseResult.stderr && (
-                    <div className="space-y-1 font-mono">
-                      <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-rose-400">
-                        Standard Error (stderr)
-                      </div>
-                      <pre className={`p-2 rounded border border-rose-500/30 bg-rose-500/10 text-rose-400 ${wrapClass}`}>
-                        {selectedCaseResult.stderr}
-                      </pre>
-                    </div>
-                  )}
+                  {/* stderr is rendered cleanly inside ErrorMessageView above */}
                 </>
               )}
             </div>
@@ -1271,11 +1327,40 @@ export const OutputPanel = memo(function OutputPanel({
                 )}
             </div>
           ) : effectiveTab === 'compiler' ? (
-            <div className="p-3 font-mono text-xs whitespace-pre-wrap break-words">
+            <div className="p-3 font-mono text-xs whitespace-pre-wrap break-words space-y-2.5">
+              {undoBanner && (
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-[11px] font-sans text-emerald-700 dark:text-emerald-300">
+                  <span>{undoBanner.summary}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={undoBanner.onUndo}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 font-medium transition-colors"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Undo</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={undoBanner.onDismiss}
+                      className="px-1.5 py-0.5 rounded hover:bg-emerald-500/20 opacity-75 hover:opacity-100"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
               {result.compileOutput ? (
-                <pre className={result.status === 'compile_error' ? 'text-rose-600 dark:text-rose-300' : 'text-amber-600 dark:text-amber-300'}>
-                  {result.compileOutput}
-                </pre>
+                <ErrorMessageView
+                  languageId={language.id}
+                  status={result.status}
+                  compileOutput={result.compileOutput}
+                  heading="Compiler Diagnostics"
+                  wrapClass={wrapClass}
+                  code={code}
+                  onJumpToLine={onJumpToLine}
+                  onApplyQuickFix={onApplyQuickFix}
+                />
               ) : (
                 <span className="text-[var(--cf-text-muted)]">
                   No compiler warnings or errors ({result.compileDurationMs} ms).
@@ -1284,13 +1369,46 @@ export const OutputPanel = memo(function OutputPanel({
             </div>
           ) : (
             <div className="p-3 space-y-3 font-mono text-xs">
-              {result.errorMessage && result.status !== 'succeeded' && (
-                <div className="p-2.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300 space-y-2">
-                  <div>{result.errorMessage}</div>
+              {undoBanner && (
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-[11px] font-sans text-emerald-700 dark:text-emerald-300">
+                  <span>{undoBanner.summary}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={undoBanner.onUndo}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 font-medium transition-colors"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Undo</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={undoBanner.onDismiss}
+                      className="px-1.5 py-0.5 rounded hover:bg-emerald-500/20 opacity-75 hover:opacity-100"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+              {((result.errorMessage && result.status !== 'succeeded') ||
+                result.compileOutput ||
+                result.stderr) && (
+                <ErrorMessageView
+                  languageId={language.id}
+                  status={result.status}
+                  compileOutput={result.compileOutput}
+                  stderr={result.stderr}
+                  errorMessage={result.status !== 'succeeded' ? result.errorMessage : null}
+                  wrapClass={wrapClass}
+                  code={code}
+                  onJumpToLine={onJumpToLine}
+                  onApplyQuickFix={onApplyQuickFix}
+                >
                   {result.phase === 'validation' &&
                     runtime &&
                     !isRuntimeActive(runtime) && (
-                      <div className="flex flex-wrap items-center gap-2 font-sans">
+                      <div className="flex flex-wrap items-center gap-2 font-sans pt-1">
                         <button
                           type="button"
                           disabled={isInstallingRuntime}
@@ -1310,35 +1428,13 @@ export const OutputPanel = memo(function OutputPanel({
                         </button>
                       </div>
                     )}
-                </div>
-              )}
-
-              {result.compileOutput && (
-                <div className="space-y-1">
-                  <div className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
-                    Compiler Diagnostics
-                  </div>
-                  <pre className="whitespace-pre-wrap break-words text-rose-600 dark:text-rose-300 bg-rose-500/10 dark:bg-rose-950/20 border border-rose-500/20 rounded p-2.5">
-                    {result.compileOutput}
-                  </pre>
-                </div>
+                </ErrorMessageView>
               )}
 
               {result.stdout && (
                 <pre className={`${wrapClass} text-[var(--cf-text-primary)] leading-relaxed`}>
                   {result.stdout}
                 </pre>
-              )}
-
-              {result.stderr && (
-                <div className="space-y-1">
-                  <div className="text-[11px] font-semibold text-rose-400">
-                    Standard Error (stderr)
-                  </div>
-                  <pre className={`${wrapClass} text-rose-600 dark:text-rose-300 leading-relaxed`}>
-                    {result.stderr}
-                  </pre>
-                </div>
               )}
 
               {!result.stdout &&
