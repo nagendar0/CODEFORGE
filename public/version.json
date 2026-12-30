@@ -1,5 +1,5 @@
 {
-  "version": "1.1.0",
-  "publishedAt": "2026-12-17T03:00:00Z",
-  "releaseNotes": "CodeForge v1.1.0 — Built-in offline C/C++ and Python execution in browser & installed PWA, 0–100% live update progress, and improved runtime setup."
+  "version": "1.2.0",
+  "publishedAt": "2026-12-30T04:52:42.770Z",
+  "releaseNotes": "CodeForge v1.2.0 — Inline error code frames with pointer carets, one-click quick fixes, run history with diffs, smoother debug trace glide animations, multi-tab editor, and exact 64-bit C++ arithmetic."
 }

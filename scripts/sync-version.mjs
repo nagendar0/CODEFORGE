@@ -67,4 +67,28 @@ if (fs.existsSync(cargoTomlPath)) {
   fs.writeFileSync(cargoTomlPath, updatedCargo, 'utf8');
 }
 
+const appVersionTsPath = path.join(root, 'src', 'utils', 'appVersion.ts');
+if (fs.existsSync(appVersionTsPath)) {
+  const raw = fs.readFileSync(appVersionTsPath, 'utf8');
+  const updated = raw.replace(
+    /(export function getClientAppVersion\(\): string \{[\s\S]*?return\s+')[^']+(';)/,
+    `$1${targetVersion}$2`,
+  );
+  if (updated !== raw) {
+    fs.writeFileSync(appVersionTsPath, updated, 'utf8');
+  }
+}
+
+const downloadPackagesPath = path.join(root, 'server', 'downloadPackages.ts');
+if (fs.existsSync(downloadPackagesPath)) {
+  const raw = fs.readFileSync(downloadPackagesPath, 'utf8');
+  const updated = raw.replace(
+    /(function resolveAppVersion\(\): string \{[\s\S]*?return\s+')[^']+(';)/,
+    `$1${targetVersion}$2`,
+  );
+  if (updated !== raw) {
+    fs.writeFileSync(downloadPackagesPath, updated, 'utf8');
+  }
+}
+
 console.log(`Synced CodeForge version to v${targetVersion}`);

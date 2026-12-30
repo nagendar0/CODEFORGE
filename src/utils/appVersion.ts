@@ -22,7 +22,7 @@ export function getClientAppVersion(): string {
   } catch {
     // ignore outside Vite bundle
   }
-  return '1.1.0';
+  return '1.2.0';
 }
 
 export async function checkServiceWorkerForUpdate(): Promise<boolean> {

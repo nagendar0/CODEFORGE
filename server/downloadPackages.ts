@@ -31,7 +31,7 @@ function resolveAppVersion(): string {
   } catch {
     // ignore read failure
   }
-  return '1.1.0';
+  return '1.2.0';
 }
 
 const APP_VERSION = resolveAppVersion();
@@ -198,7 +198,17 @@ export async function syncStaticDownloadFiles(
 
   fs.mkdirSync(outDir, { recursive: true });
   for (const file of fs.readdirSync(outDir)) {
-    if (file.endsWith('.ps1') || file.endsWith('.sh') || file.endsWith('.command')) {
+    const isOldScript =
+      file.endsWith('.ps1') || file.endsWith('.sh') || file.endsWith('.command');
+    const isStaleArchive =
+      file.startsWith('CodeForge-') &&
+      file.endsWith('-source.tar.gz') &&
+      file !== SOURCE_ARCHIVE_NAME;
+    const isStaleChecksums =
+      file.startsWith('CodeForge-') &&
+      file.endsWith('-SHA256SUMS.txt') &&
+      file !== `CodeForge-${APP_VERSION}-SHA256SUMS.txt`;
+    if (isOldScript || isStaleArchive || isStaleChecksums) {
       fs.rmSync(path.join(outDir, file), { force: true });
     }
   }
