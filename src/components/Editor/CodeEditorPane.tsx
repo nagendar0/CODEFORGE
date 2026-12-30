@@ -28,6 +28,15 @@ import type {
   EditorTab,
   LanguageDefinition,
 } from '../../types/ide';
+import {
+  computeBeamViewportOpacity,
+  computeDebugGlideDuration,
+  computeDebugTargetScrollTop,
+  computeTrailStretch,
+  easeOutCubic,
+  getDebugEventPalette,
+  type DebugEventKind,
+} from '../../utils/debugTraceMotion';
 import { resolveEditorFontStack } from '../../utils/editorFonts';
 import { analyzeCodeDiagnostics, type LiveDiagnostic } from '../../utils/liveDiagnostics';
 import { ensureMonacoOfflineConfigured } from '../../utils/monacoSetup';
@@ -132,9 +141,37 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   const breakpointDecorationsRef = useRef<monacoType.editor.IEditorDecorationsCollection | null>(null);
   const activeTabElementRef = useRef<HTMLDivElement | null>(null);
   const prevDebugLineRef = useRef<number | null>(null);
+  const prevDebugEventRef = useRef<DebugEventKind>('line');
   const prevDebugTabRef = useRef<string>(activeTabId);
+  const traceOverlayRef = useRef<HTMLDivElement | null>(null);
   const glideBeamRef = useRef<HTMLDivElement | null>(null);
   const activeSafeLineRef = useRef<number | null>(null);
+  const editorDisposablesRef = useRef<monacoType.IDisposable[]>([]);
+  const beamMotionRef = useRef<{
+    currentDocY: number;
+    startDocY: number;
+    targetDocY: number;
+    startTime: number;
+    durationMs: number;
+    lineHeight: number;
+    animating: boolean;
+    visible: boolean;
+    rafId: number | null;
+    totalDeltaY: number;
+    progress: number;
+  }>({
+    currentDocY: 0,
+    startDocY: 0,
+    targetDocY: 0,
+    startTime: 0,
+    durationMs: 260,
+    lineHeight: 20,
+    animating: false,
+    visible: false,
+    rafId: null,
+    totalDeltaY: 0,
+    progress: 1,
+  });
   const [diagnostics, setDiagnostics] = useState<LiveDiagnostic[]>([]);
   const [editorMountedTick, setEditorMountedTick] = useState(0);
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
@@ -156,12 +193,19 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   onRunShortcutRef.current = onRunShortcut;
   const onSaveRef = useRef(onSave);
   onSaveRef.current = onSave;
+  const debugSpeedMsRef = useRef(debugSpeedMs);
+  debugSpeedMsRef.current = debugSpeedMs;
+  const isDebugPlayingRef = useRef(isDebugPlaying);
+  isDebugPlayingRef.current = isDebugPlaying;
 
   const hasSteps = Boolean(debugTrace && debugTrace.steps.length > 0);
   const currentStep = hasSteps
     ? debugTrace!.steps[Math.min(Math.max(debugStepIndex, 0), debugTrace!.steps.length - 1)]
     : null;
   const activeDebugLine = currentStep?.line ?? null;
+  const currentStepEvent: DebugEventKind = currentStep?.event ?? 'line';
+  const currentEventPalette = getDebugEventPalette(currentStepEvent);
+  const stepParity = debugStepIndex % 2 === 0 ? 'a' : 'b';
 
   useEffect(() => {
     activeTabElementRef.current?.scrollIntoView({
@@ -288,54 +332,102 @@ export const CodeEditorPane = memo(function CodeEditorPane({
     );
   }, [breakpoints, activeTabId, code]);
 
+  const paintBeamRef = useRef<() => void>(() => {});
+  paintBeamRef.current = () => {
+    const editor = editorRef.current;
+    const overlay = traceOverlayRef.current;
+    const beam = glideBeamRef.current;
+    const motion = beamMotionRef.current;
+    if (!overlay || !beam) return;
+    if (!editor || !motion.visible || !activeSafeLineRef.current) {
+      overlay.style.opacity = '0';
+      return;
+    }
+
+    const scrollTop = editor.getScrollTop();
+    const layoutInfo = editor.getLayoutInfo();
+    const screenY = motion.currentDocY - scrollTop;
+    const viewportOpacity = computeBeamViewportOpacity(
+      screenY,
+      motion.lineHeight,
+      layoutInfo.height,
+    );
+    const { offsetY, extraHeight } = motion.animating
+      ? computeTrailStretch(motion.totalDeltaY, motion.progress)
+      : { offsetY: 0, extraHeight: 0 };
+
+    overlay.style.height = `${motion.lineHeight}px`;
+    overlay.style.transform = `translate3d(0, ${screenY.toFixed(2)}px, 0)`;
+    overlay.style.opacity = viewportOpacity.toFixed(3);
+
+    beam.style.height = `${(motion.lineHeight + extraHeight).toFixed(2)}px`;
+    beam.style.transform = `translate3d(0, ${offsetY.toFixed(2)}px, 0)`;
+  };
+
+  useEffect(() => {
+    return () => {
+      const motion = beamMotionRef.current;
+      if (motion.rafId !== null) {
+        window.cancelAnimationFrame(motion.rafId);
+        motion.rafId = null;
+      }
+      for (const disposable of editorDisposablesRef.current) {
+        disposable.dispose();
+      }
+      editorDisposablesRef.current = [];
+    };
+  }, []);
+
   useEffect(() => {
     const editor = editorRef.current;
     const monacoInstance = monacoRef.current;
-    const beam = glideBeamRef.current;
+    const overlay = traceOverlayRef.current;
+    const motion = beamMotionRef.current;
     if (!editor || !monacoInstance) return;
 
     if (!debugDecorationsRef.current) {
       debugDecorationsRef.current = editor.createDecorationsCollection([]);
     }
 
-    if (prevDebugTabRef.current !== activeTabId) {
+    const stopMotionLoop = () => {
+      if (motion.rafId !== null) {
+        window.cancelAnimationFrame(motion.rafId);
+        motion.rafId = null;
+      }
+      motion.animating = false;
+      motion.progress = 1;
+      motion.totalDeltaY = 0;
+    };
+
+    const switchedTab = prevDebugTabRef.current !== activeTabId;
+    if (switchedTab) {
       prevDebugTabRef.current = activeTabId;
       prevDebugLineRef.current = null;
+      prevDebugEventRef.current = 'line';
+      stopMotionLoop();
     }
-
-    const syncBeamPosition = (lineNumber: number | null, animate: boolean) => {
-      if (!beam) return;
-      if (!lineNumber || lineNumber < 1) {
-        beam.style.opacity = '0';
-        return;
-      }
-      const lineTop = editor.getTopForLineNumber(lineNumber) - editor.getScrollTop();
-      const lineHeight = editor.getOption(monacoInstance.editor.EditorOption.lineHeight);
-      if (!animate) {
-        beam.style.transition = 'none';
-      } else {
-        beam.style.transition = '';
-      }
-      beam.style.height = `${lineHeight}px`;
-      beam.style.transform = `translate3d(0, ${Math.round(lineTop)}px, 0)`;
-      beam.style.opacity = '1';
-    };
 
     if (activeDebugLine && activeDebugLine >= 1) {
       const model = editor.getModel();
       const maxLine = model ? model.getLineCount() : activeDebugLine;
       const safeLine = Math.min(Math.max(1, activeDebugLine), maxLine);
       const prevLine = prevDebugLineRef.current;
-      const parity = debugStepIndex % 2 === 0 ? 'a' : 'b';
+      const prevEvent = prevDebugEventRef.current;
+      const palette = getDebugEventPalette(currentStepEvent);
+
+      if (overlay) {
+        overlay.style.setProperty('--cf-dbg-rgb', palette.rgb);
+        overlay.style.setProperty('--cf-dbg-solid', palette.solid);
+      }
 
       const nextDecorations: monacoType.editor.IModelDeltaDecoration[] = [
         {
           range: new monacoInstance.Range(safeLine, 1, safeLine, 1),
           options: {
             isWholeLine: true,
-            className: `cf-debug-active-line-${parity}`,
-            linesDecorationsClassName: 'cf-debug-active-gutter',
-            glyphMarginClassName: `cf-debug-active-glyph-${parity}`,
+            className: `cf-debug-event-${currentStepEvent} cf-debug-active-line-${stepParity}`,
+            linesDecorationsClassName: `cf-debug-event-${currentStepEvent} cf-debug-active-gutter`,
+            glyphMarginClassName: `cf-debug-event-${currentStepEvent} cf-debug-active-glyph-${stepParity}`,
           },
         },
       ];
@@ -345,26 +437,99 @@ export const CodeEditorPane = memo(function CodeEditorPane({
           range: new monacoInstance.Range(prevLine, 1, prevLine, 1),
           options: {
             isWholeLine: true,
-            className: `cf-debug-prev-line-${parity}`,
+            className: `cf-debug-prev-event-${prevEvent} cf-debug-prev-line-${stepParity}`,
           },
         });
       }
 
       prevDebugLineRef.current = safeLine;
+      prevDebugEventRef.current = currentStepEvent;
       activeSafeLineRef.current = safeLine;
       debugDecorationsRef.current.set(nextDecorations);
-      syncBeamPosition(safeLine, true);
-      editor.revealLineInCenterIfOutsideViewport(
-        safeLine,
-        monacoInstance.editor.ScrollType.Smooth,
-      );
+
+      const lineTop = editor.getTopForLineNumber(safeLine);
+      const lineHeight = editor.getOption(monacoInstance.editor.EditorOption.lineHeight);
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+
+      motion.lineHeight = lineHeight;
+      motion.visible = true;
+
+      const shouldSnapInitial = prevLine === null || switchedTab || reducedMotion;
+      if (shouldSnapInitial || Math.abs(lineTop - motion.currentDocY) < 0.5) {
+        stopMotionLoop();
+        motion.startDocY = lineTop;
+        motion.currentDocY = lineTop;
+        motion.targetDocY = lineTop;
+        paintBeamRef.current();
+      } else {
+        if (motion.rafId !== null) {
+          window.cancelAnimationFrame(motion.rafId);
+          motion.rafId = null;
+        }
+        motion.startDocY = motion.currentDocY;
+        motion.targetDocY = lineTop;
+        motion.totalDeltaY = lineTop - motion.startDocY;
+        motion.startTime = performance.now();
+        motion.durationMs = computeDebugGlideDuration(
+          debugSpeedMsRef.current,
+          isDebugPlayingRef.current,
+          reducedMotion,
+        );
+        motion.animating = true;
+        motion.progress = 0;
+
+        const tick = (now: number) => {
+          const elapsed = now - motion.startTime;
+          const t = motion.durationMs > 0 ? Math.min(1, elapsed / motion.durationMs) : 1;
+          const eased = easeOutCubic(t);
+          motion.progress = t;
+          motion.currentDocY = motion.startDocY + motion.totalDeltaY * eased;
+          paintBeamRef.current();
+
+          if (t < 1 && motion.animating) {
+            motion.rafId = window.requestAnimationFrame(tick);
+          } else {
+            motion.animating = false;
+            motion.progress = 1;
+            motion.totalDeltaY = 0;
+            motion.currentDocY = motion.targetDocY;
+            motion.rafId = null;
+            paintBeamRef.current();
+          }
+        };
+
+        paintBeamRef.current();
+        motion.rafId = window.requestAnimationFrame(tick);
+      }
+
+      // Synchronized comfort-margin smooth scrolling keeps the active line away from viewport edges
+      const targetScrollTop = computeDebugTargetScrollTop({
+        lineTop,
+        lineHeight,
+        scrollTop: editor.getScrollTop(),
+        viewportHeight: editor.getLayoutInfo().height,
+        scrollHeight: editor.getScrollHeight(),
+      });
+      if (targetScrollTop !== null) {
+        editor.setScrollPosition(
+          { scrollTop: targetScrollTop },
+          reducedMotion
+            ? monacoInstance.editor.ScrollType.Immediate
+            : monacoInstance.editor.ScrollType.Smooth,
+        );
+      }
     } else {
+      stopMotionLoop();
       prevDebugLineRef.current = null;
+      prevDebugEventRef.current = 'line';
       activeSafeLineRef.current = null;
+      motion.visible = false;
       debugDecorationsRef.current.clear();
-      syncBeamPosition(null, false);
+      paintBeamRef.current();
     }
-  }, [activeDebugLine, hasSteps, debugStepIndex, activeTabId]);
+  }, [activeDebugLine, hasSteps, debugStepIndex, activeTabId, currentStepEvent, stepParity, editorMountedTick]);
 
   const handleMount: OnMount = (editor, monacoInstance) => {
     editorRef.current = editor;
@@ -373,30 +538,45 @@ export const CodeEditorPane = memo(function CodeEditorPane({
     breakpointDecorationsRef.current = editor.createDecorationsCollection([]);
     monacoInstance.editor.setTheme(monacoTheme);
 
-    editor.onDidChangeCursorPosition((e) => {
-      onCursorChangeRef.current(e.position.lineNumber, e.position.column);
-    });
+    for (const disposable of editorDisposablesRef.current) {
+      disposable.dispose();
+    }
 
-    editor.onDidScrollChange(() => {
-      const beam = glideBeamRef.current;
+    const resyncLineGeometry = () => {
       const lineNum = activeSafeLineRef.current;
-      if (!beam || !lineNum) return;
-      const lineTop = editor.getTopForLineNumber(lineNum) - editor.getScrollTop();
-      beam.style.transition = 'none';
-      beam.style.transform = `translate3d(0, ${Math.round(lineTop)}px, 0)`;
-    });
-
-    editor.onMouseDown((e) => {
-      const targetType = e.target.type;
-      const lineNum = e.target.position?.lineNumber;
-      if (!lineNum) return;
-      if (
-        targetType === monacoInstance.editor.MouseTargetType.GUTTER_GLYPH_MARGIN ||
-        targetType === monacoInstance.editor.MouseTargetType.GUTTER_LINE_NUMBERS
-      ) {
-        onToggleBreakpointRef.current?.(lineNum);
+      const motion = beamMotionRef.current;
+      if (!lineNum || !motion.visible) return;
+      const lineHeight = editor.getOption(monacoInstance.editor.EditorOption.lineHeight);
+      const lineTop = editor.getTopForLineNumber(lineNum);
+      motion.lineHeight = lineHeight;
+      motion.targetDocY = lineTop;
+      if (!motion.animating) {
+        motion.currentDocY = lineTop;
       }
-    });
+      paintBeamRef.current();
+    };
+
+    editorDisposablesRef.current = [
+      editor.onDidChangeCursorPosition((e) => {
+        onCursorChangeRef.current(e.position.lineNumber, e.position.column);
+      }),
+      editor.onDidScrollChange(() => {
+        paintBeamRef.current();
+      }),
+      editor.onDidLayoutChange(resyncLineGeometry),
+      editor.onDidContentSizeChange(resyncLineGeometry),
+      editor.onMouseDown((e) => {
+        const targetType = e.target.type;
+        const lineNum = e.target.position?.lineNumber;
+        if (!lineNum) return;
+        if (
+          targetType === monacoInstance.editor.MouseTargetType.GUTTER_GLYPH_MARGIN ||
+          targetType === monacoInstance.editor.MouseTargetType.GUTTER_LINE_NUMBERS
+        ) {
+          onToggleBreakpointRef.current?.(lineNum);
+        }
+      }),
+    ];
 
     editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.Enter, () => {
       onRunShortcutRef.current();
@@ -747,10 +927,18 @@ export const CodeEditorPane = memo(function CodeEditorPane({
       {/* Monaco Editor Surface with ErrorBoundary fallback */}
       <div className="flex-1 min-h-0 relative bg-[var(--cf-bg-app)] overflow-hidden">
         <div
-          ref={glideBeamRef}
+          ref={traceOverlayRef}
           aria-hidden="true"
-          className="cf-debug-glide-beam pointer-events-none absolute left-0 top-0 w-[3px] bg-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.75)] z-20 opacity-0"
-        />
+          className="cf-debug-trace-overlay"
+        >
+          <div ref={glideBeamRef} className="cf-debug-glide-beam" />
+          <div className="cf-debug-glide-sweep">
+            <div
+              key={`${activeTabId}-${debugStepIndex}-${currentStepEvent}`}
+              className={`cf-debug-glide-sweep-inner-${stepParity}`}
+            />
+          </div>
+        </div>
         <ErrorBoundary
           fallback={() => (
             <textarea
@@ -803,14 +991,16 @@ export const CodeEditorPane = memo(function CodeEditorPane({
 
       {/* Debug Step Transport & Speed Control Bar */}
       {hasSteps && currentStep && debugTrace && (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-t border-amber-500/30 bg-amber-500/5 shrink-0">
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-t transition-colors duration-200 shrink-0 ${currentEventPalette.barBorderClass} ${currentEventPalette.barBgClass}`}
+        >
           <div className="flex items-center gap-2 text-xs font-mono tabular-nums min-w-0">
             <span
-              className={`w-2 h-2 rounded-full shrink-0 ${
-                isDebugPlaying ? 'bg-amber-400 animate-ping' : 'bg-amber-400'
+              className={`w-2 h-2 rounded-full shrink-0 transition-colors duration-200 ${
+                isDebugPlaying ? `${currentEventPalette.dotClass} animate-ping` : currentEventPalette.dotClass
               }`}
             />
-            <span className="font-semibold text-amber-400 whitespace-nowrap">
+            <span className={`font-semibold whitespace-nowrap transition-colors duration-200 ${currentEventPalette.textClass}`}>
               Line {currentStep.line}
             </span>
             <span className="text-[var(--cf-text-muted)] truncate">

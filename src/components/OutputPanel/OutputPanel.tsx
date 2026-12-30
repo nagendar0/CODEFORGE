@@ -663,7 +663,9 @@ export const OutputPanel = memo(function OutputPanel({
                         heading="Standard Error (stderr)"
                         compact
                         wrapClass={wrapClass}
+                        code={code}
                         onJumpToLine={onJumpToLine}
+                        onApplyQuickFix={onApplyQuickFix}
                       />
                     )}
                   </>

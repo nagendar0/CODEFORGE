@@ -20,6 +20,11 @@ import {
 } from 'lucide-react';
 import type { ExecutionStatus } from '../../types/ide';
 import {
+  buildDiagnosticCodeFrame,
+  type CodeFrameLine,
+  type DiagnosticCodeFrame,
+} from '../../utils/errorCodeFrame';
+import {
   type DiagnosticKind,
   formatDiagnosticsAsText,
   formatDiagnosticsSummary,
@@ -52,6 +57,10 @@ interface KindStyle {
   badge: string;
   iconColor: string;
   jumpRing: string;
+  errorRowBg: string;
+  errorLineNum: string;
+  tokenHighlight: string;
+  pointerText: string;
 }
 
 const KIND_STYLES: Record<DiagnosticKind, KindStyle> = {
@@ -60,66 +69,110 @@ const KIND_STYLES: Record<DiagnosticKind, KindStyle> = {
     badge: 'border-orange-500/35 bg-orange-500/15 text-orange-700 dark:text-orange-300',
     iconColor: 'text-orange-500 dark:text-orange-400',
     jumpRing: 'hover:border-orange-500/60',
+    errorRowBg: 'bg-orange-500/[0.11] dark:bg-orange-500/[0.14]',
+    errorLineNum: 'text-orange-600 dark:text-orange-300 border-r-orange-500/50',
+    tokenHighlight: 'bg-orange-500/20 dark:bg-orange-500/25 underline decoration-orange-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-orange-600 dark:text-orange-400',
   },
   type: {
     card: 'border-violet-500/30 border-l-violet-500 bg-violet-500/[0.07] dark:bg-violet-950/25',
     badge: 'border-violet-500/35 bg-violet-500/15 text-violet-700 dark:text-violet-300',
     iconColor: 'text-violet-500 dark:text-violet-400',
     jumpRing: 'hover:border-violet-500/60',
+    errorRowBg: 'bg-violet-500/[0.11] dark:bg-violet-500/[0.14]',
+    errorLineNum: 'text-violet-600 dark:text-violet-300 border-r-violet-500/50',
+    tokenHighlight: 'bg-violet-500/20 dark:bg-violet-500/25 underline decoration-violet-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-violet-600 dark:text-violet-400',
   },
   name: {
     card: 'border-fuchsia-500/30 border-l-fuchsia-500 bg-fuchsia-500/[0.07] dark:bg-fuchsia-950/25',
     badge: 'border-fuchsia-500/35 bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300',
     iconColor: 'text-fuchsia-500 dark:text-fuchsia-400',
     jumpRing: 'hover:border-fuchsia-500/60',
+    errorRowBg: 'bg-fuchsia-500/[0.11] dark:bg-fuchsia-500/[0.14]',
+    errorLineNum: 'text-fuchsia-600 dark:text-fuchsia-300 border-r-fuchsia-500/50',
+    tokenHighlight: 'bg-fuchsia-500/20 dark:bg-fuchsia-500/25 underline decoration-fuchsia-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-fuchsia-600 dark:text-fuchsia-400',
   },
   linker: {
     card: 'border-indigo-500/30 border-l-indigo-500 bg-indigo-500/[0.07] dark:bg-indigo-950/25',
     badge: 'border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
     iconColor: 'text-indigo-500 dark:text-indigo-400',
     jumpRing: 'hover:border-indigo-500/60',
+    errorRowBg: 'bg-indigo-500/[0.11] dark:bg-indigo-500/[0.14]',
+    errorLineNum: 'text-indigo-600 dark:text-indigo-300 border-r-indigo-500/50',
+    tokenHighlight: 'bg-indigo-500/20 dark:bg-indigo-500/25 underline decoration-indigo-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-indigo-600 dark:text-indigo-400',
   },
   memory: {
     card: 'border-red-500/35 border-l-red-500 bg-red-500/[0.08] dark:bg-red-950/30',
     badge: 'border-red-500/40 bg-red-500/15 text-red-700 dark:text-red-300',
     iconColor: 'text-red-500 dark:text-red-400',
     jumpRing: 'hover:border-red-500/60',
+    errorRowBg: 'bg-red-500/[0.12] dark:bg-red-500/[0.16]',
+    errorLineNum: 'text-red-600 dark:text-red-300 border-r-red-500/55',
+    tokenHighlight: 'bg-red-500/20 dark:bg-red-500/25 underline decoration-red-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-red-600 dark:text-red-400',
   },
   math: {
     card: 'border-pink-500/35 border-l-pink-500 bg-pink-500/[0.07] dark:bg-pink-950/25',
     badge: 'border-pink-500/40 bg-pink-500/15 text-pink-700 dark:text-pink-300',
     iconColor: 'text-pink-500 dark:text-pink-400',
     jumpRing: 'hover:border-pink-500/60',
+    errorRowBg: 'bg-pink-500/[0.12] dark:bg-pink-500/[0.15]',
+    errorLineNum: 'text-pink-600 dark:text-pink-300 border-r-pink-500/55',
+    tokenHighlight: 'bg-pink-500/20 dark:bg-pink-500/25 underline decoration-pink-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-pink-600 dark:text-pink-400',
   },
   runtime: {
     card: 'border-rose-500/35 border-l-rose-500 bg-rose-500/[0.07] dark:bg-rose-950/25',
     badge: 'border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-300',
     iconColor: 'text-rose-500 dark:text-rose-400',
     jumpRing: 'hover:border-rose-500/60',
+    errorRowBg: 'bg-rose-500/[0.12] dark:bg-rose-500/[0.15]',
+    errorLineNum: 'text-rose-600 dark:text-rose-300 border-r-rose-500/55',
+    tokenHighlight: 'bg-rose-500/20 dark:bg-rose-500/25 underline decoration-rose-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-rose-600 dark:text-rose-400',
   },
   timeout: {
     card: 'border-yellow-500/35 border-l-yellow-500 bg-yellow-500/[0.08] dark:bg-yellow-950/25',
     badge: 'border-yellow-500/40 bg-yellow-500/15 text-yellow-800 dark:text-yellow-300',
     iconColor: 'text-yellow-600 dark:text-yellow-400',
     jumpRing: 'hover:border-yellow-500/60',
+    errorRowBg: 'bg-yellow-500/[0.12] dark:bg-yellow-500/[0.14]',
+    errorLineNum: 'text-yellow-700 dark:text-yellow-300 border-r-yellow-500/50',
+    tokenHighlight: 'bg-yellow-500/25 underline decoration-yellow-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-yellow-700 dark:text-yellow-400',
   },
   warning: {
     card: 'border-amber-500/30 border-l-amber-500 bg-amber-500/[0.07] dark:bg-amber-950/20',
     badge: 'border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-300',
     iconColor: 'text-amber-500 dark:text-amber-400',
     jumpRing: 'hover:border-amber-500/60',
+    errorRowBg: 'bg-amber-500/[0.11] dark:bg-amber-500/[0.14]',
+    errorLineNum: 'text-amber-700 dark:text-amber-300 border-r-amber-500/50',
+    tokenHighlight: 'bg-amber-500/20 dark:bg-amber-500/25 underline decoration-amber-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-amber-600 dark:text-amber-400',
   },
   note: {
     card: 'border-sky-500/25 border-l-sky-500 bg-sky-500/[0.06] dark:bg-sky-950/20',
     badge: 'border-sky-500/30 bg-sky-500/15 text-sky-700 dark:text-sky-300',
     iconColor: 'text-sky-500 dark:text-sky-400',
     jumpRing: 'hover:border-sky-500/60',
+    errorRowBg: 'bg-sky-500/[0.09] dark:bg-sky-500/[0.12]',
+    errorLineNum: 'text-sky-600 dark:text-sky-300 border-r-sky-500/45',
+    tokenHighlight: 'bg-sky-500/18 underline decoration-sky-500 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-sky-600 dark:text-sky-400',
   },
   info: {
     card: 'border-[var(--cf-border)] border-l-slate-400 bg-[var(--cf-bg-app)]/70',
     badge: 'border-[var(--cf-border)] bg-[var(--cf-bg-elevated)] text-[var(--cf-text-muted)]',
     iconColor: 'text-slate-400',
     jumpRing: 'hover:border-sky-500/60',
+    errorRowBg: 'bg-slate-500/10',
+    errorLineNum: 'text-slate-500 border-r-slate-400/50',
+    tokenHighlight: 'bg-slate-500/20 underline decoration-slate-400 decoration-wavy underline-offset-[3px] rounded-[2px]',
+    pointerText: 'text-slate-500 dark:text-slate-400',
   },
 };
 
@@ -149,6 +202,135 @@ function KindIcon({ kind }: { kind: DiagnosticKind }) {
     default:
       return <Bug className={cls} />;
   }
+}
+
+function renderCodeLineWithHighlight(line: CodeFrameLine, highlightClass: string): ReactNode {
+  if (
+    !line.isErrorLine ||
+    line.highlightStart === undefined ||
+    line.highlightEnd === undefined ||
+    line.highlightEnd <= line.highlightStart
+  ) {
+    return line.text || ' ';
+  }
+  const start = Math.max(0, Math.min(line.text.length, line.highlightStart));
+  const end = Math.max(start, Math.min(line.text.length, line.highlightEnd));
+  if (start === end) {
+    return (
+      <>
+        {line.text}
+        <span className={`${highlightClass} inline-block w-[0.55ch] align-middle`}>{' '}</span>
+      </>
+    );
+  }
+  return (
+    <>
+      {line.text.slice(0, start)}
+      <span className={highlightClass}>{line.text.slice(start, end)}</span>
+      {line.text.slice(end)}
+    </>
+  );
+}
+
+function ErrorCodeFrameBlock({
+  frame,
+  styles,
+  fallbackColumn,
+  onJumpToLine,
+}: {
+  frame: DiagnosticCodeFrame;
+  styles: KindStyle;
+  fallbackColumn: number | null;
+  onJumpToLine?: (line: number, column?: number) => void;
+}) {
+  const maxLineDigits = frame.lines.reduce((max, l) => {
+    if (l.lineNumber === null) return max;
+    return Math.max(max, String(l.lineNumber).length);
+  }, 1);
+  const gutterCh = Math.max(2, maxLineDigits);
+
+  return (
+    <div className="ml-5 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)]/95 overflow-x-auto">
+      <div className="min-w-max py-1 font-mono text-[11px] leading-[1.45]">
+        {frame.lines.map((line, idx) => {
+          const lineLabel =
+            line.lineNumber !== null ? String(line.lineNumber).padStart(gutterCh, ' ') : ' '.repeat(gutterCh);
+          const canJump = Boolean(onJumpToLine && line.isErrorLine && line.lineNumber !== null);
+          const handleJump = () => {
+            if (canJump && onJumpToLine && line.lineNumber !== null) {
+              onJumpToLine(line.lineNumber, line.jumpColumn ?? fallbackColumn ?? 1);
+            }
+          };
+
+          return (
+            <div key={`${line.lineNumber ?? 'x'}-${idx}`}>
+              <div
+                onClick={canJump ? handleJump : undefined}
+                role={canJump ? 'button' : undefined}
+                tabIndex={canJump ? 0 : undefined}
+                onKeyDown={
+                  canJump
+                    ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleJump();
+                        }
+                      }
+                    : undefined
+                }
+                title={
+                  canJump
+                    ? `Click to jump to Line ${line.lineNumber}:${line.jumpColumn ?? fallbackColumn ?? 1}`
+                    : undefined
+                }
+                className={`flex items-stretch whitespace-pre ${
+                  line.isErrorLine
+                    ? `${styles.errorRowBg} text-[var(--cf-text-primary)] ${canJump ? 'cursor-pointer hover:brightness-105' : ''}`
+                    : 'text-[var(--cf-text-muted)]/85'
+                }`}
+              >
+                <span
+                  className={`select-none shrink-0 px-2 border-r text-right tabular-nums ${
+                    line.isErrorLine
+                      ? `font-semibold ${styles.errorLineNum}`
+                      : 'text-[var(--cf-text-muted)]/60 border-r-[var(--cf-border)]'
+                  }`}
+                >
+                  {lineLabel}
+                </span>
+                <span className="px-2.5">
+                  {renderCodeLineWithHighlight(line, styles.tokenHighlight)}
+                </span>
+              </div>
+
+              {line.isErrorLine && line.pointerMarker && (
+                <div
+                  onClick={canJump ? handleJump : undefined}
+                  className={`flex items-stretch whitespace-pre ${styles.errorRowBg} ${canJump ? 'cursor-pointer' : ''}`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`select-none shrink-0 px-2 border-r text-right font-bold ${styles.errorLineNum}`}
+                  >
+                    {' '.repeat(gutterCh)}
+                  </span>
+                  <span className={`px-2.5 pb-0.5 font-bold tracking-normal ${styles.pointerText}`}>
+                    <span>{line.pointerPrefix ?? ''}</span>
+                    <span aria-label="Error location pointer">{line.pointerMarker}</span>
+                    {line.pointerNote && (
+                      <span className="ml-2 text-[10px] font-sans font-semibold opacity-90">
+                        {line.pointerNote}
+                      </span>
+                    )}
+                  </span>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export function ErrorMessageView({
@@ -420,11 +602,18 @@ export function ErrorMessageView({
                   </p>
                 )}
 
-                {diag.snippet && (
-                  <pre className="ml-5 p-2 rounded border border-[var(--cf-border)] bg-[var(--cf-bg-app)]/90 text-[11px] font-mono text-[var(--cf-text-primary)] overflow-x-auto leading-snug whitespace-pre">
-                    {diag.snippet}
-                  </pre>
-                )}
+                {(() => {
+                  const codeFrame = buildDiagnosticCodeFrame(diag, code, { compact });
+                  if (!codeFrame) return null;
+                  return (
+                    <ErrorCodeFrameBlock
+                      frame={codeFrame}
+                      styles={styles}
+                      fallbackColumn={diag.column}
+                      onJumpToLine={onJumpToLine}
+                    />
+                  );
+                })()}
 
                 {diag.frames && diag.frames.length > 1 && (
                   <div className="ml-5 flex flex-wrap items-center gap-1 text-[10px]">
